@@ -47,7 +47,7 @@ extern "C" {
  * ------------------------------------------------------------------------ */
 
 #define SIM_MAX_NODES     4u     /**< 同一条虚拟总线上的节点数上限 */
-#define SIM_MAX_ENDPOINTS 48u    /**< 端点表容量 */
+#define SIM_MAX_ENDPOINTS 64u    /**< 端点表容量（`k_eps` 已超过 48，改动前先数一遍） */
 #define SIM_TX_QUEUE      1024u  /**< 出站（D→M）帧队列容量 */
 
 #define SIM_GEAR_RATIO_DEFAULT       16.0f
@@ -191,6 +191,17 @@ typedef struct {
     float    mit_max_pos;          /* 335  ...config.mit_max_pos             f32 rw */
     float    mit_max_vel;          /* 336  ...config.mit_max_vel             f32 rw */
     float    mit_max_torque;       /* 337  ...config.mit_max_torque          f32 rw */
+    /* 243  MIT 词汇的 config.mit_tau_max（输出端 N·m）：MIT 12 位力矩位域的
+     *      **线上满量程**。0 = 固件旧行为（current_lim × torque_constant × gear）。
+     *      默认与 337 对齐，使 ODrive 词汇用例的帧位级不变。 */
+    float    mit_tau_max;
+    /* MIT **响应帧**电流满量程的标度语义（对应 SDK 的
+     * `JSDK_PF_MIT_CUR_FS_IMAX_GR`）：
+     *   0 = `tau_fs / kt`（钳 80 A）—— ODrive 词汇的历史模型（默认，既有用例不变）；
+     *   1 = `current_lim × gear`     —— 固件 `cb_mit_range()` 的 `cur = I_MAX × GR`。
+     * ⚠ 固件自 `config.mit_tau_max` 起把两者拆开，只有在
+     *   `mit_tau_max = i_max × kt × gr` 的旧配置下它们才恰好相等。 */
+    uint8_t  cur_fs_imax_gr;
     float    mit_max_kp;           /* 338  ...config.mit_max_kp              f32 rw */
     float    mit_max_kd;           /* 339  ...config.mit_max_kd              f32 rw */
     uint16_t error_encoder;        /* 365  axis0.encoder.error               u16 rw */
@@ -426,6 +437,30 @@ uint8_t sim_ep_width(uint8_t type);
 
 /** 按当前 node_id 查找节点（注意 node_id 可能被主站改写）。 */
 sim_node_t *sim_find_node(sim_bus_t *b, uint32_t node_id);
+
+/**
+ * MIT **命令** 12 位力矩位域的满量程（输出端 N·m）—— 固件 `TORQUE_FS`。
+ *
+ *   `mit_tau_max > 0` → 用它；
+ *   否则（0 = 固件旧行为）→ `current_lim × torque_constant × gear_ratio`。
+ *
+ * ⚠ 固件把 0 定义为 `I_MAX × KT × GR`，**不是**“禁用”或“无限制”。
+ */
+float sim_mit_tau_fs(const sim_node_t *n);
+
+/**
+ * MIT **响应帧** 12 位电流位域的满量程（电机端 A）。
+ *
+ * 两种标度，按节点开关 `cur_fs_imax_gr` 选（与 SDK 的
+ * `JSDK_PF_MIT_CUR_FS_IMAX_GR` 一一对应）：
+ *   - 0（默认）：`cb_mit_response_max_current(tau_fs, kt)` —— ODrive 词汇的历史模型；
+ *   - 1：`current_lim × gear` —— 固件 `cb_mit_range()` 的 `cur_max = I_MAX × GR`。
+ *
+ * ⚠ 与 @ref sim_mit_tau_fs 是**两个独立值**：固件自 `config.mit_tau_max` 起不再
+ *   用 `tau / kt` 推导电流量程。两者只有在 `mit_tau_max = current_lim × kt × gear`
+ *   的旧配置下才恰好相等。
+ */
+float sim_mit_cur_fs(const sim_node_t *n);
 
 /** 清空统计与故障注入（不清节点状态）。 */
 void sim_clear_stats(sim_bus_t *b);

@@ -76,6 +76,9 @@ static const sim_ep_def_t k_eps[] = {
     EP(335, "axis0.controller.config.mit_max_pos",          SIM_T_F32, SIM_ACC_READ | SIM_ACC_WRITE, mit_max_pos),
     EP(336, "axis0.controller.config.mit_max_vel",          SIM_T_F32, SIM_ACC_READ | SIM_ACC_WRITE, mit_max_vel),
     EP(337, "axis0.controller.config.mit_max_torque",       SIM_T_F32, SIM_ACC_READ | SIM_ACC_WRITE, mit_max_torque),
+    /* MIT 词汇的力矩满量程（`config.mit_tau_max`，2026-11 固件新增）。
+       ⚠ 夹具 `endpoints_mit.json` 用同一个 id 把它声明成那条路径。 */
+    EP(243, "config.mit_tau_max",                           SIM_T_F32, SIM_ACC_READ | SIM_ACC_WRITE, mit_tau_max),
     EP(338, "axis0.controller.config.mit_max_kp",           SIM_T_F32, SIM_ACC_READ | SIM_ACC_WRITE, mit_max_kp),
     EP(339, "axis0.controller.config.mit_max_kd",           SIM_T_F32, SIM_ACC_READ | SIM_ACC_WRITE, mit_max_kd),
     EP(365, "axis0.encoder.error",                          SIM_T_U16, SIM_ACC_READ | SIM_ACC_WRITE, error_encoder),
@@ -319,7 +322,7 @@ static void send_mit_response(sim_bus_t *b, sim_node_t *n, uint8_t master_id)
 
     r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
     r.kp_max  = n->mit_max_kp;  r.kd_max  = n->mit_max_kd;
-    r.tau_max = n->mit_max_torque;
+    r.tau_max = sim_mit_tau_fs(n);
 
     /* 固件把**输出端** rad / rad/s 发出（× 2π / gear_ratio） */
     resp.pos      = n->pos_estimate * (2.0f * SIM_PI) / n->gear_ratio;
@@ -330,7 +333,7 @@ static void send_mit_response(sim_bus_t *b, sim_node_t *n, uint8_t master_id)
     resp.motor_temp_c = (int16_t)n->motor_temp;
     resp.mos_temp_c   = (int16_t)n->fet_temp;
 
-    max_current = cb_mit_response_max_current(n->mit_max_torque, n->torque_constant);
+    max_current = sim_mit_cur_fs(n);
     cb_mit_pack_response(payload, &r, &resp, max_current);
 
     /* ⚠ 复刻固件：响应的 Seq 用的是**设备本地滚动计数器**，
@@ -449,7 +452,7 @@ static void handle_mit(sim_bus_t *b, sim_node_t *n, const jsdk_can_frame_t *f,
 
     r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
     r.kp_max  = n->mit_max_kp;  r.kd_max  = n->mit_max_kd;
-    r.tau_max = n->mit_max_torque;
+    r.tau_max = sim_mit_tau_fs(n);
 
     if (is_bcast) {
         if (n->node_id >= CB_MAX_BROADCAST_DEVICES) return;
@@ -1498,6 +1501,12 @@ static void node_defaults(sim_node_t *n)
     n->mit_max_pos        = SIM_MIT_POS_DEFAULT;
     n->mit_max_vel        = SIM_MIT_VEL_DEFAULT;
     n->mit_max_torque     = SIM_MIT_TAU_DEFAULT;
+    /* MIT 词汇的力矩满量程端点（243）。默认与 337 对齐 —— 只影响 MIT 词汇用例，
+       且让既有 ODrive 词汇用例的帧位级保持不变。 */
+    n->mit_tau_max        = SIM_MIT_TAU_DEFAULT;
+    /* 响应电流标度：默认沿用 ODrive 词汇的历史模型（tau/kt，钳 80 A），
+       MIT 词汇用例显式置 1 复刻固件的 `cur = I_MAX × GR`。 */
+    n->cur_fs_imax_gr     = 0u;
     n->mit_max_kp         = SIM_MIT_KP_DEFAULT;
     n->mit_max_kd         = SIM_MIT_KD_DEFAULT;
     n->error_encoder      = 0u;
@@ -1674,6 +1683,7 @@ int sim_configure(sim_bus_t *b, const char *spec)
             TRY_F32("kpmax",  mit_max_kp)
             TRY_F32("kdmax",  mit_max_kd)
             TRY_F32("tmax",   mit_max_torque)
+            TRY_F32("taumax", mit_tau_max)
             TRY_F32("vb",     vbus_voltage)
             TRY_F32("temp",   motor_temp)
             TRY_U32("hb",      heartbeat_rate_ms)
@@ -1700,6 +1710,25 @@ sim_node_t *sim_find_node(sim_bus_t *b, uint32_t node_id)
         if (b->nodes[i].node_id == node_id) return &b->nodes[i];
     }
     return NULL;
+}
+
+float sim_mit_tau_fs(const sim_node_t *n)
+{
+    if (!n) return 0.0f;
+    if (n->mit_tau_max > 0.0f) return n->mit_tau_max;
+    return n->current_lim * n->torque_constant * n->gear_ratio;
+}
+
+float sim_mit_cur_fs(const sim_node_t *n)
+{
+    if (!n) return 1.0f;
+
+    if (n->cur_fs_imax_gr) {
+        /* 固件：`r->cur_max = (I_MAX * GR > 0.0f) ? I_MAX * GR : 1.0f;` */
+        float cur = n->current_lim * n->gear_ratio;
+        return (cur > 0.0f) ? cur : 1.0f;
+    }
+    return cb_mit_response_max_current(sim_mit_tau_fs(n), n->torque_constant);
 }
 
 void sim_set_desc_rate(sim_bus_t *b, uint32_t frames_per_ms)

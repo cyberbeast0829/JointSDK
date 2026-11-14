@@ -608,7 +608,10 @@ typedef struct {
     float gear_ratio;               /**< 齿比（ODrive: …gear_ratio；MIT: config.gr） */
     float mit_max_pos;              /**< 单位：rad（输出端；MIT: config.p_max） */
     float mit_max_vel;              /**< 单位：rad/s（输出端；MIT: config.v_max） */
-    float mit_max_torque;           /**< 单位：N·m（输出端；MIT 无端点，按 i_max×kt×gr 派生） */
+    float mit_max_torque;           /**< MIT **线上**力矩位域的满量程（输出端 N·m，**不是可达力矩**）。
+                                         ODrive: `axis0.controller.config.mit_max_torque`（337）；
+                                         MIT: `config.mit_tau_max`（读到 0 = 固件旧行为
+                                         ⇒ 按 `current_lim × torque_constant × gear_ratio` 派生）。 */
     float mit_max_kp;               /**< ODrive: …mit_max_kp；MIT: config.kp_max */
     float mit_max_kd;               /**< ODrive: …mit_max_kd；MIT: config.kd_max */
     float torque_constant;          /**< N·m/A；解码 MIT 响应电流所必需（MIT: config.kt） */
@@ -625,6 +628,9 @@ typedef struct {
  */
 typedef struct {
     float    gear_ratio;
+    /* `mit_max_torque` = MIT 线上力矩位域满量程（输出端 N·m）：MIT 词汇即
+       `config.mit_tau_max`（读到 0 时已按 i_max×kt×gr 派生）；
+       ⚠ 它是**量程**，不是可达力矩。字段顺序属于公共 ABI，不要重排。 */
     float    mit_max_pos, mit_max_vel, mit_max_torque, mit_max_kp, mit_max_kd;
     float    torque_constant;
     uint32_t node_id;
@@ -666,7 +672,10 @@ JSDK_API jsdk_status_t jsdk_context_add_joint(jsdk_context_t *ctx,
  *        - ODrive 词汇：`axis0.motor.config.*` / `axis0.controller.config.mit_max_*`；
  *        - MIT 扁平词汇：`config.gr / config.kt / config.p_max / …`。
  *      缺 `mit_max_torque` 时用 `current_lim × torque_constant × gear_ratio` **派生**
- *      （三项必须是真读到的值，不猜）。
+ *      （三项必须是真读到的值，不猜）。MIT 词汇的 `config.mit_tau_max` 读到 **0**
+ *      也走同一条派生路径（固件把它定义为 `I_MAX × KT × GR`）。
+ *      ⚠ 这是**线上量程**，不是可达力矩；且 MIT **响应帧**的电流满量程是**另一个**
+ *      值（`current_lim × gear_ratio`），不要用 `tau_max / torque_constant` 反推。
  *   3. 发现标定参数并读回实际值（`jsdk_joint_config_t` 里显式给的数值优先）；
  *   4. 端点解析：从设备下载 JSON 描述符（JSON_DESC_READ 0x24 → 0x25 流）并增量解析，
  *      得到全部端点 ID（见 §18）。**SDK 不内置静态端点表**，因此换固件不会读错参数。
@@ -910,7 +919,9 @@ JSDK_API void jsdk_context_estop(jsdk_context_t *ctx);
 typedef struct {
     double   pos;            /**< 输出端 rad */
     double   vel;            /**< 输出端 rad/s */
-    double   current_A;      /**< 电机端 A（由 MIT 响应解码，量程需 torque_constant） */
+    double   current_A;      /**< 电机端 A（由 MIT 响应解码；满量程见 docs/DESIGN §2.2：
+                                  MIT 词汇是 `current_lim × gear_ratio`，ODrive 词汇是
+                                  `min(mit_max_torque / torque_constant, 80 A)`） */
     double   torque_Nm;      /**< 估算值：current_A × torque_constant × gear_ratio */
     double   t_motor_C;      /**< 电机温度（心跳，1 °C） */
     double   t_fet_C;        /**< MOSFET 温度（心跳，1 °C） */

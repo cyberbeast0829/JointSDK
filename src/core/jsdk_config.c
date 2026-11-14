@@ -405,12 +405,20 @@ static jsdk_status_t calibrate_joint(jsdk_context_t *ctx, jsdk_joint_t *j)
      *
      * 端点缺失/读失败**不阻塞 configure** —— 只是没有默认值，届时由
      * `jsdk_joint__tau_lim_to_wire_a()` 兑底并置 `JSDK_JF_TORQUE_LIM_UNSET`。
+     *
+     * ⚠ 同一个端点也是 CURRENT 模式的指令上限来源之一：固件把 `0x04` 换算成
+     *   输出端力矩后钳到 `TORQUE_FS`，再钳到 `i_max`（见 `jsdk_joint.c` 的
+     *   `current_cmd_limit_A()`）。
      */
     j->tau_lim_default_Nm = 0.0;
+    j->current_lim_a = 0.0f;
     if (j->ep_current_lim != 0u) {
         if (read_f32(ctx, j->cfg.node_id, j->ep_current_lim, &cur_lim_a) == 0
-            && cur_lim_a > 0.0f && j->torque_constant > 0.0) {
-            j->tau_lim_default_Nm = (double)cur_lim_a * j->torque_constant;
+            && cur_lim_a > 0.0f) {
+            j->current_lim_a = cur_lim_a;
+            if (j->torque_constant > 0.0) {
+                j->tau_lim_default_Nm = (double)cur_lim_a * j->torque_constant;
+            }
         }
     }
 
@@ -424,28 +432,63 @@ static jsdk_status_t calibrate_joint(jsdk_context_t *ctx, jsdk_joint_t *j)
         jsdk_joint_seterr(j, "read MIT velocity range endpoint failed");
         return JSDK_ERR_TRANSPORT;
     }
-    if (j->cfg.mit_max_torque != 0.0f) {
-        j->range.tau_max = j->cfg.mit_max_torque;
-    } else if (j->ep_mit_tau != 0u) {
-        if (read_f32(ctx, j->cfg.node_id, j->ep_mit_tau, &j->range.tau_max) != 0) {
-            jsdk_joint_seterr(j, "read MIT torque range endpoint failed");
-            return JSDK_ERR_TRANSPORT;
-        }
-    } else if ((j->profile_flags & (uint8_t)JSDK_PF_TAU_MAX_DERIVED) != 0u) {
-        /* MIT 词汇没有 `mit_max_torque`：固件按 `I_MAX × KT × GR` 动态算
-           （`can_cyberbeast.c` 的 `cb_mit_range()`）。三项都必须是**真读到的**；
-           读不到就报错 —— 绝不拿 0 或记忆值凑一个量程（那会让 MIT 帧静默回绕）。 */
-        if (!(cur_lim_a > 0.0f) || !(j->torque_constant > 0.0f)
-            || !(j->gear_ratio > 0.0f)) {
-            jsdk_joint_seterr(j, "cannot derive MIT torque range: need "
-                                 "current_lim, torque_constant and gear_ratio");
+    /*
+     * MIT 力矩位域的**线上满量程**（输出端 N·m）—— 不是“能出多大力”。
+     *
+     * 三个来源，按优先级：
+     *   1. 调用方在 cfg 里显式给的 `mit_max_torque`；
+     *   2. 设备的显式端点（ODrive `axis0.controller.config.mit_max_torque` /
+     *      MIT `config.mit_tau_max`）；
+     *   3. 派生 `current_lim × torque_constant × gear_ratio`。
+     *
+     * ⚠ MIT 家族的 `config.mit_tau_max` 读到 **0** 时必须落回第 3 条：固件对 0
+     *   的定义就是 `TORQUE_FS = I_MAX × KT × GR`。把 0 当量程会让 12 位力矩位域
+     *   的跨度为 0（编出来全是 0），而且不会有任何报错。
+     * ⚠ 量程 ≠ 可达力矩：实际出力仍受 `current_lim` / 温度降流 / `config.torque_lim`
+     *   限制，量程内超限的命令只会让电流环饱和。
+     */
+    {
+        int need_derive = 0;
+
+        if (j->cfg.mit_max_torque != 0.0f) {
+            j->range.tau_max = j->cfg.mit_max_torque;
+        } else if (j->ep_mit_tau != 0u) {
+            float fs = 0.0f;
+
+            if (read_f32(ctx, j->cfg.node_id, j->ep_mit_tau, &fs) != 0) {
+                jsdk_joint_seterr(j, "read MIT torque range endpoint failed");
+                return JSDK_ERR_TRANSPORT;
+            }
+            if (fs > 0.0f) {
+                j->range.tau_max = fs;
+            } else if ((j->profile_flags
+                        & (uint16_t)JSDK_PF_TAU_FS_ZERO_DERIVES) != 0u) {
+                need_derive = 1;
+            } else {
+                /* 该家族不把 0 定义为“旧行为” ⇒ 原样保留，交给
+                   `calib_is_sane()` 明确拒绝（绝不静默换成别的值）。 */
+                j->range.tau_max = fs;
+            }
+        } else if ((j->profile_flags & (uint16_t)JSDK_PF_TAU_MAX_DERIVED) != 0u) {
+            need_derive = 1;
+        } else {
+            jsdk_joint_seterr(j, "no MIT torque range: neither an explicit "
+                                 "mit_max_torque endpoint nor current_lim");
             return JSDK_ERR_NOT_FOUND;
         }
-        j->range.tau_max = cur_lim_a * j->torque_constant * j->gear_ratio;
-    } else {
-        jsdk_joint_seterr(j, "no MIT torque range: neither an explicit "
-                             "mit_max_torque endpoint nor current_lim");
-        return JSDK_ERR_NOT_FOUND;
+
+        if (need_derive) {
+            /* 三项都必须是**真读到的**；读不到就报错 —— 绝不拿 0 或记忆值凑一个
+               量程（那会让 MIT 帧静默回绕）。 */
+            if (!(j->current_lim_a > 0.0f) || !(j->torque_constant > 0.0f)
+                || !(j->gear_ratio > 0.0f)) {
+                jsdk_joint_seterr(j, "cannot derive MIT torque full scale: need "
+                                     "current_lim, torque_constant and gear_ratio");
+                return JSDK_ERR_NOT_FOUND;
+            }
+            j->range.tau_max = j->current_lim_a * j->torque_constant
+                               * j->gear_ratio;
+        }
     }
     if (j->cfg.mit_max_kp != 0.0f)         j->range.kp_max = j->cfg.mit_max_kp;
     else if (read_f32(ctx, j->cfg.node_id, j->ep_mit_kp, &j->range.kp_max) != 0) {

@@ -50,8 +50,24 @@ static int calib_is_sane(const jsdk_joint_t *j)
 void jsdk_joint__apply_calibration(jsdk_joint_t *j)
 {
     if (!jsdk_joint_check(j)) return;
-    j->max_current_a = cb_mit_response_max_current(j->range.tau_max,
-                                                   j->torque_constant);
+
+    /*
+     * MIT **响应帧**的电流满量程（电机端 A）。
+     *
+     * ⚠ 它**不是** `tau_max / torque_constant`。固件自 `config.mit_tau_max`
+     *   （2026-11）起把“MIT 力矩位域满量程”与“响应电流位域满量程”拆成两个
+     *   独立值，后者恒为 `cur_max = I_MAX × GR`（`can_cyberbeast.c` 的
+     *   `cb_mit_range()`）。若仍按旧公式推导，力矩满量程一旦不等于
+     *   `I_MAX × KT × GR`（例如出厂 mit_tau_max = 5 N·m），**电流读数会整体按
+     *   这个比例缩放**，而且没有任何报错。
+     */
+    if ((j->profile_flags & (uint16_t)JSDK_PF_MIT_CUR_FS_IMAX_GR) != 0u
+        && j->current_lim_a > 0.0f && j->gear_ratio > 0.0f) {
+        j->max_current_a = j->current_lim_a * j->gear_ratio;
+    } else {
+        j->max_current_a = cb_mit_response_max_current(j->range.tau_max,
+                                                       j->torque_constant);
+    }
 
     if (calib_is_sane(j)) {
         j->calibrated = 1u;
@@ -219,7 +235,7 @@ void jsdk_joint__on_mit_response(jsdk_joint_t *j, const uint8_t *data, uint8_t l
      *   其它（IDLE/RESET）                    → 1 IDLE
      * ODrive 词汇**不覆盖**：那里 `axis0.current_state` 更精确（含 6/7/16 子状态）。
      */
-    if ((j->profile_flags & (uint8_t)JSDK_PF_STATE_FROM_NIBBLE) != 0u) {
+    if ((j->profile_flags & (uint16_t)JSDK_PF_STATE_FROM_NIBBLE) != 0u) {
         uint8_t a = 1u;
         if (r.mode >= JSDK_MODESTATE_CLOSED_LOOP && r.mode <= JSDK_MODESTATE_TORQUE) a = 8u;
         else if (r.mode == JSDK_MODESTATE_CALIBRATING) a = 4u;
@@ -671,6 +687,40 @@ static double jsdk_joint__tau_lim_to_wire_a(jsdk_joint_t *j)
     return 0.0;
 }
 
+/**
+ * CURRENT 模式指令的上限（电机端 A）—— 固件**两层**钳位取小。
+ *
+ * 固件 `0x04` 的链路（`can_cyberbeast.c` / `foc.c`）：
+ *   1. `cb_current_control()` 把指令换算成**输出端**力矩 `i × KT × GR`，交给
+ *      `cb_torque_like()`；
+ *   2. `cb_torque_like()` 把它钳到 `±TORQUE_FS`（`config.mit_tau_max`，
+ *      0 ⇒ `I_MAX × KT × GR`）；
+ *   3. 控制律再把 `torque / (KT × GR)` 钳到 `±i_max`。
+ *
+ * ⇒ 真正可达的是 `min(i_max, TORQUE_FS / (KT × GR))`。只按 `i_max` 判越界是**不够**的：
+ *   新固件默认 `mit_tau_max = 5 N·m` 而 `i_max` 可达 12 A，第 2 层常常**先**生效，
+ *   中间那段指令会被固件**静默**钳掉（不报错、不回报），现场表现为“给得比拿到的大”。
+ *
+ * 两个来源都读不到时才退回响应帧的电流满量程（`max_current_a`，只是兜底，
+ * 不是设备能力）。
+ */
+static double current_cmd_limit_A(const jsdk_joint_t *j)
+{
+    double lim = 0.0;
+
+    if (j->current_lim_a > 0.0f) lim = (double)j->current_lim_a;
+
+    if (j->range.tau_max > 0.0f && j->torque_constant > 0.0f
+        && j->gear_ratio > 0.0f) {
+        double by_tau = (double)j->range.tau_max
+                        / ((double)j->torque_constant * (double)j->gear_ratio);
+        if (lim <= 0.0 || by_tau < lim) lim = by_tau;
+    }
+
+    if (lim > 0.0) return lim;
+    return (double)j->max_current_a;
+}
+
 /** 越界处理：返回 1 = 已按安全帧替换目标，0 = 目标可用。 */
 static int reject_or_clamp(jsdk_joint_t *j)
 {
@@ -696,7 +746,7 @@ static int reject_or_clamp(jsdk_joint_t *j)
         if (j->tgt.kd < 0.0 || j->tgt.kd > (double)j->range.kd_max) bad = 1;
     }
     if (j->mode == JSDK_MODE_CURRENT) {
-        lim = (double)j->max_current_a;
+        lim = current_cmd_limit_A(j);
         if (j->tgt.cur_A > lim || j->tgt.cur_A < -lim) bad = 1;
     }
     if (!bad) return 0;
@@ -729,7 +779,7 @@ static int reject_or_clamp(jsdk_joint_t *j)
             if (j->tgt.kd > (double)j->range.kd_max) j->tgt.kd = (double)j->range.kd_max;
         }
         if (j->mode == JSDK_MODE_CURRENT) {
-            lim = (double)j->max_current_a;
+            lim = current_cmd_limit_A(j);
             if (j->tgt.cur_A > lim)       j->tgt.cur_A = lim;
             else if (j->tgt.cur_A < -lim) j->tgt.cur_A = -lim;
         }

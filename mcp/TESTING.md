@@ -48,6 +48,7 @@ python -c "from jsdk_can import _abi; print(_abi.loaded_path())"
 | `gear_ratio` | `7.75` | 与旧记录一致 |
 | `torque_constant` | **`0.0804683`** | ⚠ **第 4 个不同值**（0.0385 → 0.0904 → 0.0824 → 0.0865 → 0.08199 → 0.08047） |
 | `mit_max_pos / vel / torque` | `12.5 / 65.0 / 50.0` | `mit_max_torque` 曾被误当 18 |
+| `config.mit_tau_max` | `5.0`（2026-11 固件默认） | **MIT 力矩位域满量程**（线上量程，≠ 可达力矩）；0 = 旧行为 `i_max×kt×gr` |
 | `mit_max_kp / kd` | `500.0 / 5.0` | |
 | `break_timeout_ms` | `0` | = **超时检测禁用**（不是 100 ms） |
 | `heartbeat_rate_ms` | `100` | 路径是 `axis0.config.can.heartbeat_rate_ms` |

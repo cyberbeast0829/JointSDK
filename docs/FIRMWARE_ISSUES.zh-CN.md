@@ -174,7 +174,7 @@ if (msg.len < (slot + 1) * 8) return;                    // 太短就安全地�
 |---|---|
 | `pos` | `−mit_max_pos` |
 | `vel` | `−mit_max_vel` |
-| `tau` | `−mit_max_torque` |
+| `tau` | `−mit_max_torque`（MIT 词汇 = `config.mit_tau_max`，0 时为 `I_MAX × KT × GR`） |
 
 即 **满力矩反向**。设备侧没有任何"零值保护"（0 在 MIT 编码里是有意义的正值端点，不是"无效"）。
 

@@ -137,7 +137,7 @@ typedef enum {
     JSDK_EPKEY_CURLIM,          /**< 额定/告警电流 A（电机端） */
     JSDK_EPKEY_POS_MAX,         /**< MIT 位置量程 rad（输出端） */
     JSDK_EPKEY_VEL_MAX,         /**< MIT 速度量程 rad/s（输出端） */
-    JSDK_EPKEY_TAU_MAX,         /**< MIT 力矩量程 N·m（输出端；可派生） */
+    JSDK_EPKEY_TAU_MAX,         /**< MIT **线上**力矩位域满量程 N·m（输出端；可派生） */
     JSDK_EPKEY_KP_MAX,          /**< MIT kp 量程 */
     JSDK_EPKEY_KD_MAX,          /**< MIT kd 量程 */
     JSDK_EPKEY_NODE_ID,         /**< CAN 节点号 */
@@ -164,10 +164,6 @@ typedef enum {
 #define JSDK_PF_STATE_FROM_NIBBLE 0x20u  /**< 状态由 MIT 响应/心跳 nibble 提供 */
 #define JSDK_PF_ZERO_REQUIRES_IDLE 0x40u /**< SET_ZERO 只在静息态（MENU）生效 */
 
-/*
- * ⚠ 0x80 是**最后一位**：再加能力位就要把 `profile_flags` 扩成 `uint16_t`
- *   （它现在是 `uint8_t`，见下面的 `jsdk_joint_t`）。
- */
 #define JSDK_PF_ZERO_NEEDS_BOOT   0x80u /**< SET_ZERO 只写**零点存储**（并落 Flash）；
                                           *   报告位置**不保证**立刻为 0。
                                           *
@@ -176,6 +172,25 @@ typedef enum {
                                           *   多圈位置是连续累计，置零后位置有时
                                           *   立刻读 0、有时不动（取决于累计圈数），
                                           *   拿位置当判据会把成功的置零报成 TIMEOUT。 */
+
+/*
+ * 0x100 起需要 `profile_flags` 是 `uint16_t`（已是，见下面的 `jsdk_joint_t`）。
+ */
+#define JSDK_PF_TAU_FS_ZERO_DERIVES 0x100u /**< MIT 力矩满量程端点读到 **0** 表示
+                                            *   “沿用固件旧行为”：满量程 = cur_lim × kt × gear。
+                                            *   固件：`TORQUE_FS = (MIT_TAU_MAX > 0) ?
+                                            *   MIT_TAU_MAX : (I_MAX * KT * GR)`。
+                                            *
+                                            *   ⇒ 读到 0 时**必须**派生，不能把 0 当量程
+                                            *   （否则 MIT 帧的力矩位域跨度为 0，编解码全是 0）。 */
+#define JSDK_PF_MIT_CUR_FS_IMAX_GR  0x200u /**< MIT **响应帧**电流满量程 = cur_lim × gear
+                                            *   （固件 `cb_mit_range()` 的 `cur = I_MAX * GR`）。
+                                            *
+                                            *   ⚠ 与**命令**侧力矩满量程是**两回事**：固件
+                                            *   自 `config.mit_tau_max` 起把两者拆开了，
+                                            *   `tau_max / torque_constant` 只在旧固件上
+                                            *   恰好等于 `I_MAX × GR`。未置位的家族仍用
+                                            *   `cb_mit_response_max_current()`。 */
 /** 该 MsgType 对本关节是否刷新固件超时（profile 感知版）。 */
 int jsdk_joint__feeds_watchdog(const jsdk_joint_t *j, uint8_t msgtype);
 
@@ -262,10 +277,23 @@ struct jsdk_joint {
     jsdk_joint_config_t cfg;   /**< 用户给的配置副本（0 = 自动发现） */
 
     /* ---- 标定量程（configure() 从描述符读回，全部为设备实际值） ---- */
-    cb_mit_range_t    range;
+    cb_mit_range_t    range;          /**< MIT 命令/应答的**线上**量程（tau_max 见下） */
     float             gear_ratio;
     float             torque_constant;
-    float             max_current_a;  /**< cb_mit_response_max_current() */
+    /**
+     * MIT **响应帧**的电流满量程（电机端 A）。
+     *
+     * ⚠ 与 `range.tau_max` 无固定关系：固件自 `config.mit_tau_max`（2026-11）起把
+     *   “MIT 力矩位域满量程”和“响应电流位域满量程”拆成了两个独立值。MIT 家族按
+     *   固件 `cur = I_MAX × GR` 算（见 `JSDK_PF_MIT_CUR_FS_IMAX_GR`），其他家族仍用
+     *   `cb_mit_response_max_current(range.tau_max, torque_constant)`。
+     */
+    float             max_current_a;
+    /** 设备额定/告警电流（电机端 A，`config.i_max` / `current_lim`）；0 = 没读到。
+     *  用途：CURRENT 模式的指令上限之一（固件的两层钳位见
+     *  `jsdk_joint.c` 的 `current_cmd_limit_A()`，实际取
+     *  `min(本值, range.tau_max / (torque_constant × gear_ratio))`）。 */
+    float             current_lim_a;
     jsdk_unit_scale_t scale;
     uint8_t           calibrated;     /**< 1 = 量程/齿比/力矩常数均有效 */
     uint8_t           shared_desc;    /**< 1 = 端点表复用自同总线其它节点 */
@@ -280,7 +308,7 @@ struct jsdk_joint {
 
     /* ---- 设备 profile（见 jsdk_profile.c） ---- */
     uint8_t  dev_family;          /**< jsdk_devfamily_t；0 = 尚未解析 */
-    uint8_t  profile_flags;       /**< JSDK_PF_* 能力位 */
+    uint16_t profile_flags;       /**< JSDK_PF_* 能力位 */
     uint8_t  wd_type;             /**< 看门狗端点的 jsdk_ep_type_t（宽度可能非 u16） */
     uint8_t  errlatch_type;       /**< `ep_error_latch` 的 jsdk_ep_type_t */
     uint8_t  family_hint;         /**< 调用方指定的家族；0 = AUTO */

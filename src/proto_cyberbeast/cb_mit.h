@@ -183,10 +183,16 @@ typedef struct {
 } cb_mit_response_t;
 
 /**
- * 响应帧里 current 字段的满量程（A）。
+ * 响应帧里 current 字段的满量程（A）—— **ODrive 词汇**的公式。
  *
  * 固件：`max_current = mit_max_torque / torque_constant`，并钳到 80 A；
  * 若 `torque_constant <= 0.001` 则回退 40 A。
+ *
+ * ⚠ **MIT 扁平词汇的设备不要用本函数**：其固件（`cb_mit_range()`）的电流满量程是
+ *   独立的 `cur_max = I_MAX × GR`，与力矩位域满量程（`config.mit_tau_max`）无关。
+ *   两者只有在 `mit_tau_max = I_MAX × KT × GR` 的旧配置下才恰好相等；用本函数
+ *   会让电流读数整体按 `tau_max / (I_MAX*KT*GR)` 缩放而**不报任何错**。
+ *   L3 已按 `JSDK_PF_MIT_CUR_FS_IMAX_GR` 区分，见 `jsdk_joint__apply_calibration()`。
  *
  * @warning 必须传设备真实 `torque_constant`（v8 端点 247），否则电流/力矩全错。
  */

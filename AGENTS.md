@@ -250,6 +250,22 @@ or log as if it were category-1 will deceive the next person who reads it.
   **`kp` is NOT converted.** MIT's `kp` *is* the **output-side stiffness**; do not multiply or divide by
   `gear_ratio`. (On the SDK side, `stiffness → kp` should be an identity map. This was derived wrongly
   twice and finally settled by three independent measurements on real hardware.)
+- **力矩"满量程"是两个不同的值，不要互相推导**（固件 2026-11 起显式拆开）。
+  **There are TWO different torque "full scales" — never derive one from the other** (the firmware
+  split them apart in 2026-11).
+
+  | 用途 Use | 满量程 Full scale | 来源 Source |
+  |---|---|---|
+  | MIT 命令的 12 位力矩位域 MIT command tau field | 输出端 N·m / output-side N·m | `config.mit_tau_max`（0 ⇒ `I_MAX × KT × GR`） |
+  | MIT **响应**的 12 位电流位域 MIT **response** current field | 电机端 A / motor-side A | `I_MAX × GR` |
+
+  ⇒ `tau_max / torque_constant` **只在** `mit_tau_max = I_MAX × KT × GR` 时才等于后者；
+  用旧公式会把电流读数整体按比例缩放，**不报任何错**。
+  ⇒ `tau_max / torque_constant` equals the latter **only** when `mit_tau_max = I_MAX × KT × GR`;
+  the old formula scales every current reading with no error at all.
+  ⇒ 满量程是**线上协议量程**，不是"能出多大力"：超出 `I_MAX × KT × GR` 的命令只会让电流环饱和。
+  ⇒ The full scale is a **wire-protocol range**, not "how much torque is available": commands beyond
+  `I_MAX × KT × GR` merely saturate the current loop.
 
 ### 2.2 ⚠ 必须现场读取、绝不写死的值
 ### 2.2 ⚠ Values that MUST be read on site, NEVER hardcoded
@@ -262,6 +278,7 @@ change between measurements). In a document, log, example, or test fixture such 
 be "a record of one measurement" — never a "specification".
 
 - `gear_ratio`、`torque_constant`、`mit_max_pos` / `mit_max_torque` / `mit_max_vel`
+- `config.mit_tau_max`（MIT 力矩位域满量程，默认 5 N·m，可被现场改写）/ MIT tau field full scale
 - `torque_lim`、`current_lim`、`vel_limit`
 - 端点 ID（**全部**）/ Endpoint IDs (**all of them**)
 - `heartbeat_rate_ms`、`watchdog` 相关值 / `heartbeat_rate_ms`, watchdog-related values

@@ -10,8 +10,8 @@
  * |---|---|---|---|
  * | POS_CONTROL | 0x01 / 0x81 | Classic 8B ・ FD 12B | **输出端**度、**输出端**RPM、**电机端**A |
  * | VEL_CONTROL | 0x02 / 0x82 | 8B（Classic/FD 同布局） | **输出端**RPM、**电机端**A |
- * | TORQUE_CONTROL | 0x03 / 0x83 | ≥4B | **电机端**N·m |
- * | CURRENT_CONTROL | 0x04 | ≥4B（**无广播版本**） | **电机端**A |
+ * | TORQUE_CONTROL | 0x03 / 0x83 | ≥4B | **电机端**N·m（固件 ×GR 后钳到 ±`TORQUE_FS`） |
+ * | CURRENT_CONTROL | 0x04 | ≥4B（**无广播版本**） | **电机端**A（固件 ×KT×GR 后钳到 ±`TORQUE_FS`） |
  *
  * ⚠ 两个容易踩的坑（均由固件源码核实）：
  *

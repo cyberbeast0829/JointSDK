@@ -89,7 +89,19 @@
 | `0xC1` | FAULT_ALERT | M→全局 | 载荷被忽略 |
 
 **MIT 响应帧（8B）**：`pos16 | vel12 | err4 | current12 | mode4 | motor_temp u8(-50) | mos_temp u8(-50)`。
-其中 `current` 满量程 = `min(mit_max_torque / torque_constant, 80 A)`，取不到时回退 ±40 A → **SDK 必须读 `torque_constant` 才能正确解码电流**。
+
+`current` 的满量程与**力矩位域**满量程是**两个独立值**（固件 2026-11 的 `config.mit_tau_max`
+修订把它们彻底拆开）：
+
+| 词汇 | 力矩位域满量程（命令） | `current` 满量程（响应） |
+|---|---|---|
+| MIT 扁平词汇（`config.*`） | `config.mit_tau_max`（N·m，输出端）；**读到 0** = `I_MAX × KT × GR` | `I_MAX × GR`（`cb_mit_range()` 的 `cur_max`） |
+| ODrive 词汇 | `axis0.controller.config.mit_max_torque`（端点 337） | `min(mit_max_torque / torque_constant, 80 A)`，取不到回退 ±40 A |
+
+⚠ **`tau_max / torque_constant` 不是通用的电流量程公式**：它只在
+`tau_max = I_MAX × KT × GR` 的旧配置下才恰好等于 `I_MAX × GR`。两者一旦分开
+（例如出厂 `mit_tau_max = 5 N·m`），继续用旧公式会让 `current` 读数整体按比例
+缩放，而**不会有任何报错**。
 
 **响应解复用规则**：`0x00/0x01/0x02/0x03/0x40/0x49` 的回复 **MsgType 全部是 `0x00`**、`Priority = HIGH_CTRL`、Seq 递增。SDK 必须按 `(Source, Priority, MsgType)` 分派，且必须容忍"未请求的 MIT 响应"。
 
@@ -394,7 +406,9 @@ typedef struct {
     float       gear_ratio;         /* 0 = 从设备读（端点 242 @v8） */
     float       mit_max_pos;        /* 0 = 从设备读（端点 335），单位 rad(输出端) */
     float       mit_max_vel;        /* 0 = 从设备读（端点 336），rad/s(输出端) */
-    float       mit_max_torque;     /* 0 = 从设备读（端点 337），N·m(输出端) */
+    float       mit_max_torque;     /* 0 = 从设备读（ODrive 端点 337 / MIT config.mit_tau_max），
+                                       线上力矩位域的满量程 N·m(输出端)，**不是可达力矩**；
+                                       MIT 词汇读到 0 时按 i_max×kt×gr 派生 */
     float       mit_max_kp;         /* 0 = 从设备读（端点 338） */
     float       mit_max_kd;         /* 0 = 从设备读（端点 339） */
     float       torque_constant;    /* 0 = 从设备读（端点 247 @v8），解码电流必需 */

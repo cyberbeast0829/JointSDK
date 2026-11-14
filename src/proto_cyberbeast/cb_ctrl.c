@@ -177,8 +177,10 @@ size_t cb_ctrl_torque_pack(uint8_t *dst, float target_torque_nm, uint8_t *flags)
 
     if (!dst) return 0u;
 
-    /* 力矩是 float32，**没有**线上量程可钳 —— 实际限制由设备的
-       `torque_lim` / `current_lim` 决定，L2 无从得知。因此这里只防 NaN。 */
+    /* 力矩是 float32，**线上没有定点量程**可钳；但固件会把换算到输出端的值
+       钳到 `±TORQUE_FS`（`config.mit_tau_max`，0 ⇒ `I_MAX × KT × GR`），而且
+       **静默**钳位、不回报。L3 先用 `range.tau_max`（= 同一量程）判越界，
+       所以这里只防 NaN。 */
     if (target_torque_nm != target_torque_nm) {
         f |= CB_CTRL_TAU_F_TAU;
         inv = 1u;

@@ -42,7 +42,7 @@ typedef struct {
     const char *name;      /**< 日志用短名 */
     const jsdk_profile_path_t *paths;
     unsigned n_paths;
-    uint8_t  base_flags;   /**< 该家族的固有语义（JSDK_PF_*） */
+    uint16_t base_flags;   /**< 该家族的固有语义（JSDK_PF_*） */
 } jsdk_profile_def_t;
 
 /* ==========================================================================
@@ -76,9 +76,16 @@ static const jsdk_profile_path_t k_odrive_paths[] = {
 /*
  * mini-cheetah 派生固件（N32H473 移植）：扁平 `config.*` + `action.*`。
  *
- * ⚠ 它**没有** `mit_max_torque` 端点：固件按 `I_MAX × KT × GR` 动态算
- *   （见 `can_cyberbeast.c` 的 `cb_mit_range()`），所以这里留空，由
- *   `calibrate_joint()` 用 `CURLIM × TCONST × GEAR` 派生。
+ * ⚠ 力矩满量程有**独立端点** `config.mit_tau_max`（输出端 N·m，2026-11 加入，
+ *   出厂默认 5.0）。它是 MIT 12 位力矩位域的**线上量程**，与物理可达力矩
+ *   （`i_max × kt × gr`）无关 —— 超出部分只会让电流环饱和。
+ *   **读到 0 表示“沿用旧行为”**（固件 `TORQUE_FS = (MIT_TAU_MAX > 0) ?
+ *   MIT_TAU_MAX : (I_MAX * KT * GR)`），所以这里置了
+ *   `JSDK_PF_TAU_FS_ZERO_DERIVES`：`calibrate_joint()` 读到 0 时按
+ *   `CURLIM × TCONST × GEAR` 派生，绝不把 0 当量程。
+ *   更老的固件没有这个端点，同一条派生路径即可覆盖。
+ * ⚠ **响应帧**的电流满量程是另一个值（固件 `cur = I_MAX × GR`），见
+ *   `JSDK_PF_MIT_CUR_FS_IMAX_GR`。
  * ⚠ 状态与标定也不走端点枚举：状态看 MIT 响应 / 心跳 nibble，标定写
  *   `action.calibrate`。两者都用能力位表达。
  */
@@ -88,6 +95,7 @@ static const jsdk_profile_path_t k_mit_paths[] = {
     { JSDK_EPKEY_CURLIM,        { "config.i_max", NULL, NULL } },
     { JSDK_EPKEY_POS_MAX,       { "config.p_max", NULL, NULL } },
     { JSDK_EPKEY_VEL_MAX,       { "config.v_max", NULL, NULL } },
+    { JSDK_EPKEY_TAU_MAX,       { "config.mit_tau_max", NULL, NULL } },
     { JSDK_EPKEY_KP_MAX,        { "config.kp_max", NULL, NULL } },
     { JSDK_EPKEY_KD_MAX,        { "config.kd_max", NULL, NULL } },
     { JSDK_EPKEY_NODE_ID,       { "config.can_id", NULL, NULL } },
@@ -121,8 +129,9 @@ static const jsdk_profile_def_t g_profiles[] = {
       JSDK_COUNT_OF(k_odrive_paths), 0u },
     { JSDK_DEVFAMILY_CYBERBEAST_MIT, "mit", k_mit_paths,
       JSDK_COUNT_OF(k_mit_paths),
-      (uint8_t)(JSDK_PF_STATE_FROM_NIBBLE | JSDK_PF_ZERO_REQUIRES_IDLE
-                | JSDK_PF_WD_FEEDS_CURRENT | JSDK_PF_ZERO_NEEDS_BOOT) },
+      (uint16_t)(JSDK_PF_STATE_FROM_NIBBLE | JSDK_PF_ZERO_REQUIRES_IDLE
+                 | JSDK_PF_WD_FEEDS_CURRENT | JSDK_PF_ZERO_NEEDS_BOOT
+                 | JSDK_PF_TAU_FS_ZERO_DERIVES | JSDK_PF_MIT_CUR_FS_IMAX_GR) },
 };
 
 #define JSDK_PROFILE_COUNT JSDK_COUNT_OF(g_profiles)
@@ -218,7 +227,7 @@ typedef struct {
  * 必需项（除非调用方已在 cfg 里给了数值）：
  *   GEAR / TCONST / POS_MAX / VEL_MAX / KP_MAX / KD_MAX。
  * 力矩量程三选一：cfg.mit_max_torque / 显式 TAU_MAX 端点 /
- *   CURLIM 端点（可派生 = cur_lim × kt × gear）。
+ *   CURLIM 端点（可派生 = cur_lim × kt × gear；MIT 的 TAU_MAX 读到 0 时也走它）。
  */
 static int try_profile(jsdk_context_t *ctx, const jsdk_joint_t *j,
                        const jsdk_profile_def_t *d, jsdk_ep_set_t *set)
@@ -269,7 +278,7 @@ jsdk_status_t jsdk_profile_resolve(jsdk_context_t *ctx, jsdk_joint_t *j)
     for (i = 0u; i < JSDK_PROFILE_COUNT; ++i) {
         const jsdk_profile_def_t *d = &g_profiles[i];
         jsdk_ep_set_t set;
-        uint8_t flags;
+        uint16_t flags;
 
         if (hint != JSDK_DEVFAMILY_AUTO && d->family != hint) continue;
         tried_any = 1;
@@ -303,16 +312,16 @@ jsdk_status_t jsdk_profile_resolve(jsdk_context_t *ctx, jsdk_joint_t *j)
 
         flags = d->base_flags;
         if (set.ep[JSDK_EPKEY_TAU_MAX] != 0u) {
-            flags |= JSDK_PF_TAU_MAX_EXPLICIT;
+            flags |= (uint16_t)JSDK_PF_TAU_MAX_EXPLICIT;
         } else if (set.ep[JSDK_EPKEY_CURLIM] != 0u) {
-            flags |= JSDK_PF_TAU_MAX_DERIVED;
+            flags |= (uint16_t)JSDK_PF_TAU_MAX_DERIVED;
         }
         if (set.ep[JSDK_EPKEY_REQUESTED_STATE] != 0u) {
-            flags |= JSDK_PF_HAS_HOME;   /* ODrive: HOMING(11) 走 requested_state */
+            flags |= (uint16_t)JSDK_PF_HAS_HOME;   /* ODrive: HOMING(11) 走 requested_state */
         }
         if (set.ep[JSDK_EPKEY_ACTION_CALIBRATE] != 0u
             && set.type[JSDK_EPKEY_ACTION_CALIBRATE] == (uint8_t)JSDK_EP_FUNCTION) {
-            flags |= JSDK_PF_ACTION_CALIBRATE;
+            flags |= (uint16_t)JSDK_PF_ACTION_CALIBRATE;
         }
 
         j->profile_flags = flags;
@@ -367,7 +376,7 @@ const char *jsdk_profile_action_calibrate(const jsdk_joint_t *j)
     const jsdk_profile_path_t *p;
 
     if (!jsdk_joint_check(j)) return NULL;
-    if ((j->profile_flags & (uint8_t)JSDK_PF_ACTION_CALIBRATE) == 0u) return NULL;
+    if ((j->profile_flags & (uint16_t)JSDK_PF_ACTION_CALIBRATE) == 0u) return NULL;
     d = profile_def(j->dev_family);
     p = profile_path(d, JSDK_EPKEY_ACTION_CALIBRATE);
     return (p && p->cand[0]) ? p->cand[0] : NULL;
@@ -379,7 +388,7 @@ int jsdk_joint__feeds_watchdog(const jsdk_joint_t *j, uint8_t msgtype)
     /* MIT 固件的 `cb_torque_like()` 对 0x04 也把 controller.timeout 清零
        （ODrive 不会 —— 那是 F19 安全缺口）。按 profile 区分，避免误补 MIT 帧。 */
     if (msgtype == (uint8_t)CB_MSG_CURRENT_CONTROL
-        && (j->profile_flags & (uint8_t)JSDK_PF_WD_FEEDS_CURRENT) != 0u) {
+        && (j->profile_flags & (uint16_t)JSDK_PF_WD_FEEDS_CURRENT) != 0u) {
         return 1;
     }
     return 0;

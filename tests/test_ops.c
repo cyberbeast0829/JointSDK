@@ -2811,9 +2811,10 @@ static void test_state_poll(void)
 /**
  * 设备 profile：同一份 SDK 接 MIT 扁平词汇。
  *
- * 验证三件事（就是现场报告的三个阻断点）：
+ * 验证四件事（前三条是现场报告的阻断点，第四条是 2026-11 固件修订）：
  *   ① `configure()` 不再要求 7 条 ODrive 路径，而是按描述符识别 MIT 词汇；
- *   ② 没有 `mit_max_torque` 时，用 `i_max × kt × gr` **派生**（且必须真读到）；
+ *   ② 力矩满量程取 `config.mit_tau_max`；读到 **0** 时按 `i_max × kt × gr` 派生
+ *      （固件 `TORQUE_FS` 的定义，且必须真读到）；
  *   ③ 看门狗端点宽度按描述符（这里故意声明为 **int32**）——写死 2 字节会被
  *      固件以 `EP_ERR_BAD_LEN` 静默丢弃。
  */
@@ -2895,11 +2896,15 @@ static void test_mit_profile(void)
 {
     fix_t fx;
 
-    printf("[mit] flat endpoint vocabulary + derived torque range + int32 watchdog\n");
+    printf("[mit] flat endpoint vocabulary + explicit torque full scale + int32 watchdog\n");
 
     if (fx_open(&fx, "0:id=1,hb=0,timeout=30000,fd", 1u) != 0) {
         printf("      FATAL: fixture failed\n"); g_fail++; g_checks++; return;
     }
+    /* 复刻真机默认：`config.mit_tau_max` = 5.0 N·m（与 i_max × kt × gr 无关），
+       且响应电流标度用固件语义 `cur = I_MAX × GR`。 */
+    fx.sim->nodes[0].mit_tau_max = 5.0f;
+    fx.sim->nodes[0].cur_fs_imax_gr = 1u;
     if (sim_set_desc(fx.sim, g_json_mit, (uint32_t)g_json_mit_len, 0x1234u) != 0) {
         printf("      FATAL: sim_set_desc(mit) failed\n"); g_fail++; g_checks++;
         fx_close(&fx); return;
@@ -2917,10 +2922,18 @@ static void test_mit_profile(void)
     CHECK(fx.j->range.kd_max > 0.0f);
     CHECK(fx.j->calibrated == 1u);
 
-    /* tau_max 必须恰好等于 current_lim × kt × gear（三项都是设备真值）。 */
-    CHECK_NEAR(fx.j->range.tau_max,
-               (double)fx.j->tau_lim_default_Nm * (double)fx.j->gear_ratio,
-               1e-3);
+    /* --- 固件 2026-11 修订的回归点 ---------------------------------------
+     * ① tau_max = `config.mit_tau_max`（MIT 力矩位域的**线上满量程**），
+     *    **不再**是 current_lim × kt × gear；
+     * ② 响应帧的电流满量程 = `cur_lim × gear`（固件 `cur = I_MAX * GR`），
+     *    与 tau_max / kt 无关 —— 旧 SDK 用后者，一旦两者不等，电流读数会
+     *    整体按 `tau_max / (I_MAX*KT*GR)` 缩放且不报任何错。
+     */
+    CHECK_NEAR(fx.j->range.tau_max, 5.0, 1e-6);
+    CHECK_NEAR(fx.j->max_current_a,
+               (double)fx.j->current_lim_a * (double)fx.j->gear_ratio, 1e-3);
+    CHECK(fabs((double)fx.j->max_current_a
+               - (double)fx.j->range.tau_max / (double)fx.j->torque_constant) > 1.0);
 
     /* 看门狗：描述符声明 int32，写入必须真的落到 4 字节上。 */
     CHECK_EQ(jsdk_joint_set_watchdog_ms(fx.j, 250u), JSDK_OK);
@@ -2939,6 +2952,59 @@ static void test_mit_profile(void)
     for (unsigned k = 0u; k < 10u; ++k) fx_cycle(&fx);
     CHECK_EQ(fx.sim->nodes[0].last_control_msgtype, CB_MSG_MIT_CONTROL);
     CHECK_EQ(fx.sim->nodes[0].armed, 1u);
+
+    /*
+     * 端到端验证**响应帧电流**的解码量程（这次固件修订的核心之一）。
+     *
+     * 给一条已知的**输出端**力矩 ⇒ 模型算 `iq = tau / (gear × kt)` 并把它放进
+     * MIT 响应/心跳（12 位、满量程 = `i_max × gear` = 640 A）。SDK 必须用**同一个**
+     * 量程解码；若还按 `tau_max / torque_constant`（5 / 0.0385 ≈ 130 A，旧代码
+     * 再钳到 80 A）解，这个 1.6 A 会被解成 0.2 A 量级 —— 差 8 倍，落在容差外。
+     * 1 LSB = 2 × 640 / 4095 ≈ 0.31 A，故按 0.35 A 容差。
+     *
+     * ⚠ 不能直接写 `nodes[0].iq_measured`：驱动器模型每拍会用
+     *   `cmd_torque_motor_nm / torque_constant` 重算它（那是设备的真值来源）。
+     */
+    jsdk_joint_set_mit(fx.j, 0.1, 0.0, 0.0, 0.0, 1.0);      /* 输出端 1 N·m */
+    for (unsigned k = 0u; k < 32u; ++k) fx_cycle(&fx);
+    {
+        double want = (double)fx.sim->nodes[0].iq_measured;
+
+        CHECK(want > 1.0);                                   /* 模型确实算出了电流 */
+        CHECK_NEAR(fx.j->fb.current_A, want, 0.35);
+        printf("      MIT response current: iq=%.3f A -> decoded %.3f A (fs %.1f A)\n",
+               want, fx.j->fb.current_A, (double)fx.j->max_current_a);
+    }
+
+    /*
+     * CURRENT 模式的上限 = 固件**两层**钳位取小：
+     * `min(i_max, TORQUE_FS / (KT × GR))`。这里 5 N·m / (0.0385 × 16) ≈ 8.1 A
+     * < i_max 40 A ⇒ 上限必须是 8.1 A；只按 i_max 判会放过 8.1~40 A 那段，
+     * 而固件会把它们**静默**钳掉。
+     */
+    {
+        double by_tau = (double)fx.j->range.tau_max
+                        / ((double)fx.j->torque_constant
+                           * (double)fx.j->gear_ratio);
+        double lim = by_tau < (double)fx.j->current_lim_a ? by_tau
+                                                          : (double)fx.j->current_lim_a;
+
+        jsdk_joint_set_mode(fx.j, JSDK_MODE_CURRENT);
+        jsdk_joint_clear_status_flags(fx.j, JSDK_JF_TARGET_REJECTED);
+        jsdk_joint_set_current_A(fx.j, lim * 2.0);
+        fx_cycle(&fx);
+        CHECK((fx.j->status_flags & JSDK_JF_TARGET_REJECTED) != 0u);
+        printf("      CURRENT limit %.2f A (i_max %.1f A, by tau %.2f A) -> rejected\n",
+               lim, (double)fx.j->current_lim_a, by_tau);
+        jsdk_joint_clear_status_flags(fx.j, JSDK_JF_TARGET_REJECTED);
+
+        jsdk_joint_set_current_A(fx.j, lim * 0.5);
+        fx_cycle(&fx);
+        CHECK((fx.j->status_flags & JSDK_JF_TARGET_REJECTED) == 0u);
+        jsdk_joint_set_mode(fx.j, JSDK_MODE_MIT);
+        jsdk_joint_set_mit(fx.j, 0.1, 0.0, 1.0, 0.1, 0.0);
+        fx_cycle(&fx);
+    }
 
     /* 使能中置零必须拒绝：该固件 SET_ZERO 只在 MENU 生效，闭环里调用会
        **静默什么都不做**，所以要在发帧之前挡下来。 */
@@ -3016,6 +3082,41 @@ static void test_mit_profile(void)
             fx_close(&f2);
         } else {
             printf("      FATAL: second fixture failed\n"); g_fail++; g_checks++;
+        }
+    }
+
+    /*
+     * `config.mit_tau_max = 0` = 固件定义的“旧行为”：满量程回到
+     * `I_MAX × KT × GR`。**必须派生**，不能把 0 当量程 —— 否则 12 位力矩位域
+     * 的跨度为 0（编出来全是 0，且不会有任何报错）。
+     */
+    {
+        fix_t f3;
+
+        if (fx_open(&f3, "0:id=1,hb=0,timeout=30000,fd", 1u) == 0) {
+            f3.sim->nodes[0].mit_tau_max = 0.0f;
+            f3.sim->nodes[0].cur_fs_imax_gr = 1u;
+            (void)sim_set_desc(f3.sim, g_json_mit, (uint32_t)g_json_mit_len, 0x1234u);
+            if (fx_configure(&f3) == 0) {
+                CHECK_NEAR(f3.j->range.tau_max,
+                           (double)f3.j->current_lim_a
+                               * (double)f3.j->torque_constant
+                               * (double)f3.j->gear_ratio,
+                           1e-3);
+                CHECK(f3.j->calibrated == 1u);
+                /* 电流满量程仍是 i_max × gear（与 tau_max 的取值无关） */
+                CHECK_NEAR(f3.j->max_current_a,
+                           (double)f3.j->current_lim_a * (double)f3.j->gear_ratio,
+                           1e-3);
+                printf("      mit_tau_max=0 -> derived %.3f N·m, cur fs %.1f A\n",
+                       (double)f3.j->range.tau_max, (double)f3.j->max_current_a);
+            } else {
+                printf("      FATAL: configure(mit_tau_max=0) failed\n");
+                g_fail++; g_checks++;
+            }
+            fx_close(&f3);
+        } else {
+            printf("      FATAL: third fixture failed\n"); g_fail++; g_checks++;
         }
     }
 }

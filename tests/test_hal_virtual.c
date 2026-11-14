@@ -370,7 +370,7 @@ static void test_mit(void)
 
     r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
     r.kp_max  = n->mit_max_kp;  r.kd_max  = n->mit_max_kd;
-    r.tau_max = n->mit_max_torque;
+    r.tau_max = sim_mit_tau_fs(n);
 
     cb_mit_pack_command(payload, &r, pos_out, vel_out, 100.0f, 1.0f, tau_out, NULL);
     /* 期望值 = 把载荷解回来（量化后的值），而不是请求值 */
@@ -398,8 +398,7 @@ static void test_mit(void)
     /* --- 响应能被 SDK 解码，且 pos 回到**输出端 rad** --- */
     {
         cb_mit_response_t resp;
-        float max_cur = cb_mit_response_max_current(n->mit_max_torque,
-                                                    n->torque_constant);
+        float max_cur = sim_mit_cur_fs(n);
         float lsb16 = 2.0f * n->mit_max_pos / 65535.0f;
 
         CHECK_EQ(recv_mit_response(&f, 1u, &out), 1);
@@ -416,8 +415,7 @@ static void test_mit(void)
     /* --- MIT 响应 4-bit ErrorCode：取值与固件逐值一致（⚠ 0x8=OVERLOAD、0x9=CAN_TIMEOUT）--- */
     {
         cb_mit_response_t resp;
-        float max_cur = cb_mit_response_max_current(n->mit_max_torque,
-                                                    n->torque_constant);
+        float max_cur = sim_mit_cur_fs(n);
         uint64_t merr[5];
         uint32_t aerr[5];
         uint8_t  want[5];
@@ -523,7 +521,7 @@ static void test_mit(void)
         if (n && n2) {
             r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
             r.kp_max  = n->mit_max_kp;  r.kd_max  = n->mit_max_kd;
-            r.tau_max = n->mit_max_torque;
+            r.tau_max = sim_mit_tau_fs(n);
             cb_mit_pack_command(c, &r, 0.75f, 0.0f, 0.0f, 0.0f, 0.0f, NULL);
 
             /* node 2 的槽位号是 2，Classic 下读不到它 → 只发 8 字节即可 */
@@ -603,7 +601,7 @@ static void test_ctrl(void)
             cb_mit_range_t r;
             r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
             r.kp_max = n->mit_max_kp;   r.kd_max = n->mit_max_kd;
-            r.tau_max = n->mit_max_torque;
+            r.tau_max = sim_mit_tau_fs(n);
             float e_pos, e_vel, e_kp, e_kd, e_tau;
             cb_mit_pack_command(payload, &r, 0.0f, 0.0f, 0.0f, 0.0f, 7.5f, NULL);
             cb_mit_unpack_command(payload, &r, &e_pos, &e_vel, &e_kp, &e_kd, &e_tau);
@@ -678,15 +676,14 @@ static void test_query(void)
     /* --- 对照：MIT 响应把同一物理量换算成**输出端 rad** --- */
     r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
     r.kp_max = n->mit_max_kp;   r.kd_max = n->mit_max_kd;
-    r.tau_max = n->mit_max_torque;
+    r.tau_max = sim_mit_tau_fs(n);
     cb_mit_pack_command(mp, &r, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, NULL);
     drain(&f);
     CHECK_EQ(send_frame(&f, 1u, CB_MSG_MIT_CONTROL, CB_PRI_HIGH_CTRL, mp, 8u, 1), 0);
     CHECK_EQ(recv_mit_response(&f, 1u, &out), 1);
     {
         cb_mit_response_t resp;
-        float max_cur = cb_mit_response_max_current(n->mit_max_torque,
-                                                    n->torque_constant);
+        float max_cur = sim_mit_cur_fs(n);
         float lsb16 = 2.0f * r.pos_max / 65535.0f;
         cb_mit_unpack_response(out.data, &r, max_cur, &resp);
         /* 同一位置，两种单位：电机端 2.0 turns = 输出端 2×2π/gear rad。
@@ -843,7 +840,7 @@ static void test_heartbeat_timeout(void)
         cb_mit_range_t r;
         r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
         r.kp_max = n->mit_max_kp;   r.kd_max = n->mit_max_kd;
-        r.tau_max = n->mit_max_torque;
+        r.tau_max = sim_mit_tau_fs(n);
         cb_mit_pack_command(mp, &r, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f, NULL);
 
         for (int i = 0; i < 4; ++i) {
@@ -911,7 +908,7 @@ static void test_heartbeat_timeout(void)
             CHECK_EQ(n->break_timeout, 0u);
             r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
             r.kp_max = n->mit_max_kp;   r.kd_max = n->mit_max_kd;
-            r.tau_max = n->mit_max_torque;
+            r.tau_max = sim_mit_tau_fs(n);
             cb_mit_pack_command(mp, &r, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, NULL);
             CHECK_EQ(send_frame(&f, 1u, CB_MSG_START_MOTOR, CB_PRI_CTRL, NULL, 0u, 1), 0);
             CHECK_EQ(send_frame(&f, 1u, CB_MSG_MIT_CONTROL, CB_PRI_HIGH_CTRL,
@@ -940,7 +937,7 @@ static void test_heartbeat_timeout(void)
         if (n) {
             r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
             r.kp_max = n->mit_max_kp;   r.kd_max = n->mit_max_kd;
-            r.tau_max = n->mit_max_torque;
+            r.tau_max = sim_mit_tau_fs(n);
             cb_mit_pack_command(mp, &r, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, NULL);
             cb_ctrl_current_pack(cur, 2.0f, NULL);
 
@@ -1551,7 +1548,7 @@ static void test_estop(void)
     CHECK_EQ(send_frame(&f, 2u, CB_MSG_START_MOTOR, CB_PRI_CTRL, NULL, 0u, 1), 0);
     r.pos_max = n1->mit_max_pos; r.vel_max = n1->mit_max_vel;
     r.kp_max = n1->mit_max_kp;   r.kd_max = n1->mit_max_kd;
-    r.tau_max = n1->mit_max_torque;
+    r.tau_max = sim_mit_tau_fs(n1);
     cb_mit_pack_command(mp, &r, 0.5f, 2.0f, 0.0f, 0.0f, 5.0f, NULL);
     CHECK_EQ(send_frame(&f, 1u, CB_MSG_MIT_CONTROL, CB_PRI_HIGH_CTRL, mp, 8u, 1), 0);
     jsdk_hal_virtual_advance_ms(f.h, 20u);

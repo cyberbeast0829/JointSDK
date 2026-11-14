@@ -62,7 +62,7 @@ jsdk_joint_set_device_family(j, JSDK_DEVFAMILY_ODRIVE);   /* configure() 之前 
 | `CURLIM` | `axis0.motor.config.current_lim` | `config.i_max` |
 | `POS_MAX` | `axis0.controller.config.mit_max_pos` | `config.p_max` |
 | `VEL_MAX` | `axis0.controller.config.mit_max_vel` | `config.v_max` |
-| `TAU_MAX` | `axis0.controller.config.mit_max_torque` | **无 → 派生** |
+| `TAU_MAX` | `axis0.controller.config.mit_max_torque` | `config.mit_tau_max`（**0 = 派生**） |
 | `KP_MAX` / `KD_MAX` | `…mit_max_kp` / `…mit_max_kd` | `config.kp_max` / `config.kd_max` |
 | `NODE_ID` | `axis0.config.can.node_id` | `config.can_id` |
 | `HB_RATE` | `axis0.config.can.heartbeat_rate_ms` | `config.can_hb_ms` |
@@ -75,8 +75,10 @@ jsdk_joint_set_device_family(j, JSDK_DEVFAMILY_ODRIVE);   /* configure() 之前 
 
 | 能力位 | 含义 | 谁有 |
 |---|---|---|
-| `TAU_MAX_EXPLICIT` | 有显式力矩量程端点 | ODrive |
-| `TAU_MAX_DERIVED` | `tau_max = cur_lim × kt × gear` | MIT |
+| `TAU_MAX_EXPLICIT` | 有显式力矩满量程端点 | ODrive（337）、MIT（`config.mit_tau_max`） |
+| `TAU_FS_ZERO_DERIVES` | 力矩满量程端点读到 **0** = 固件旧行为 ⇒ 派生 `cur_lim × kt × gear` | MIT |
+| `TAU_MAX_DERIVED` | **没有**端点时 `tau_max = cur_lim × kt × gear` | MIT（更老的固件） |
+| `MIT_CUR_FS_IMAX_GR` | MIT **响应帧**电流满量程 = `cur_lim × gear`（固件 `cur_max = I_MAX × GR`） | MIT |
 | `WD_FEEDS_CURRENT` | `0x04 CURRENT` 也刷新固件超时 | MIT |
 | `HAS_HOME` | `requested_state` 支持 HOMING(11) | ODrive |
 | `ACTION_CALIBRATE` | 标定走 `action.calibrate` | MIT |
@@ -120,6 +122,12 @@ jsdk_joint_set_device_family(j, JSDK_DEVFAMILY_ODRIVE);   /* configure() 之前 
 - **端点 ID 仍然不内置**：profile 只存路径名，ID 一律运行时从描述符解析。
 - **数值仍然必须现场读**：`gear_ratio` / `torque_constant` / 量程都不写死；
   `tau_max` 派生也必须三项都真的读到，否则 `JSDK_ERR_NOT_FOUND`。
+- **力矩满量程 ≠ 可达力矩**：`config.mit_tau_max`（默认 5 N·m）只是 MIT 12 位力矩
+  位域的**线上量程**；实际出力仍受 `config.i_max × kt × gr`、温度降流与
+  `config.torque_lim` 限制，量程内超限的命令只会让电流环饱和。改这个值等于**改协议**——
+  上位机必须读同一端点后按同一值编解码。
+- **MIT 响应帧的电流满量程是另一个值**（`i_max × gr`，见 `MIT_CUR_FS_IMAX_GR`）：
+  不要再按 `tau_max / torque_constant` 反推，两者被拆开后会让电流读数整体缩放而不报错。
 - **MIT 固件的 `config.kt` 默认是 1.0（占位值）**：拓扑能跑，但物理力矩数值不可信，
   上机前要标定或写入真实值。
 - **MIT 的 CAN 超时不锁存**：超时只 `zero_commands()`，轴仍在闭环，但 MIT 响应的

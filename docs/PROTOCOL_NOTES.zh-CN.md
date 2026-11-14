@@ -480,12 +480,15 @@ motor.config.torque_lim = cur_limit_A × torque_constant   ← ⚠ 持久改写
 ```
 
 **固件**：`control_mode = TORQUE_CONTROL`、`input_mode = TORQUE_RAMP`、
-`input_torque_ = 原值`（**不做任何换算**）。
+`input_torque_ = 原值/gear_ratio`（电机端 → 输出端），并把输出端值**钳到
+`±TORQUE_FS`**（`config.mit_tau_max`；0 ⇒ `I_MAX × KT × GR`）。
 
 > ⚠ **本帧的力矩是电机端，而 MIT 帧是输出端** —— 两者相差一个 `gear_ratio`！
 > MIT 路径做的是 `motor_torque = torque / gear_ratio`（输出端 → 电机端），
-> 而本帧直接把值赋给 `input_torque_`。固件此处**不一致**；
+> 而本帧是**反向**换算（电机端 → 输出端）。固件此处**端别不一致**；
 > SDK 只忠实转发，L3 必须分别按对端换算（见 §4.7）。
+> ⚠ 钳位量程 `TORQUE_FS` 是**线上协议量程**（2026-11 固件独立成 `config.mit_tau_max`，
+> 默认 5 N·m），与物理可达力矩 `I_MAX × KT × GR` 不是一回事。
 
 **响应**：MIT 响应格式。
 
@@ -499,7 +502,14 @@ motor.config.torque_lim = cur_limit_A × torque_constant   ← ⚠ 持久改写
 [0..3] f32 目标电流【A，电机端】
 ```
 
-**固件**：与力矩控制同路径，但值先乘 `torque_constant`。
+**固件**：与力矩控制同路径 —— 先 `× torque_constant`（→ 电机端 N·m），再
+`× gear_ratio`（→ 输出端），**钳到 `±TORQUE_FS`**（`config.mit_tau_max`；
+0 ⇒ `I_MAX × KT × GR`），最后由控制律把 `torque / (KT × GR)` 钳到 `±i_max`。
+
+> ⚠ 因此**实际可达电流** = `min(i_max, TORQUE_FS / (KT × GR))`，不是单独的 `i_max`。
+> 新固件默认 `mit_tau_max = 5 N·m` 时，力矩那一层常常**先**生效（同一参数下
+> 上限可能只有 8 A 量级，而 `i_max` 允许 12 A）。超出部分被**静默**钳位、
+> 不回报 —— SDK 侧按这个 `min()` 判越界。
 
 > ⚠ 三条重要限制：
 > 1. **不回复**（无反馈）；参考工具 `cyberbeast_tool.py` 也只用 `send_cmd()` 发送、不等响应；

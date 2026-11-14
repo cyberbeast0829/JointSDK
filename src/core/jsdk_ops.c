@@ -719,7 +719,7 @@ jsdk_status_t jsdk_joint_set_zero_here(jsdk_joint_t *j)
      * 静默什么也不做，最后只报“position did not become 0”，误导性很强。
      * ODrive 允许闭环里置零，所以按能力位区分。
      */
-    if ((j->profile_flags & (uint8_t)JSDK_PF_ZERO_REQUIRES_IDLE) != 0u) {
+    if ((j->profile_flags & (uint16_t)JSDK_PF_ZERO_REQUIRES_IDLE) != 0u) {
         uint8_t ms = 0u;
         if (poll_mode_state(j, &ms) == JSDK_OK
             && ms != JSDK_MODESTATE_IDLE && ms != JSDK_MODESTATE_RESET) {
@@ -735,7 +735,7 @@ jsdk_status_t jsdk_joint_set_zero_here(jsdk_joint_t *j)
      *   ZERO_NEEDS_BOOT → 零点存储式：比对零点端点（见上）
      *   其它            → 位置立刻变 0（ODrive 语义）
      */
-    if ((j->profile_flags & (uint8_t)JSDK_PF_ZERO_NEEDS_BOOT) != 0u) {
+    if ((j->profile_flags & (uint16_t)JSDK_PF_ZERO_NEEDS_BOOT) != 0u) {
         return set_zero_stored_and_wait(j);
     }
 
@@ -794,7 +794,7 @@ jsdk_status_t jsdk_joint_calibrate(jsdk_joint_t *j)
     if (j->ep_requested_state != 0u) {
         return request_state_and_wait(j, 3u, budget);
     }
-    if ((j->profile_flags & (uint8_t)JSDK_PF_ACTION_CALIBRATE) != 0u) {
+    if ((j->profile_flags & (uint16_t)JSDK_PF_ACTION_CALIBRATE) != 0u) {
         return action_calibrate_and_wait(j, budget);
     }
 
@@ -930,7 +930,7 @@ jsdk_status_t jsdk_joint_home(jsdk_joint_t *j)
     /* `home()` 的语义是 ODrive 的 AxisState = HOMING(11)。
        ⚠ **绝不能**把 MIT 的 `action.zero` 当回零：那是“把当前位置设为零点”，
        与“限速运动去找原点”完全不同。 */
-    if ((j->profile_flags & (uint8_t)JSDK_PF_HAS_HOME) == 0u) {
+    if ((j->profile_flags & (uint16_t)JSDK_PF_HAS_HOME) == 0u) {
         jsdk_joint_seterr(j,
             "home() unsupported on family '%s' (no requested_state/HOMING); "
             "use jsdk_joint_set_zero_here() for a zero offset instead",
