@@ -686,8 +686,21 @@ static int cmd_err(cli_app_t *a)
 {
     jsdk_fault_info_t f;
     jsdk_status_t st = jsdk_joint_query_error_detail(a->joint, &f);
+    int fam;
 
     if (st != JSDK_OK) { cli_error(a, "err", st); return CLI_EXIT_FAIL; }
+
+    /*
+     * 位图语义随家族不同：MIT 词汇是全故障压进一个 bitmap（foc.h 的
+     * FAULT_*），用 ODrive 的 Axis::Error 表会把 STALL/OVERLOAD 认错。
+     * `err` 默认不下载描述符；没有描述符就不知道家族 ⇒ 此时**不编名字**，
+     * 只打原始值（宁可少说，不能猜错）。有描述符时 getter 会只读探测一次。
+     */
+    fam = jsdk_joint_get_device_family(a->joint);
+    if (fam == (int)JSDK_DEVFAMILY_AUTO && a->ctx) {
+        (void)jsdk_context_desc_fetch(a->ctx);
+        fam = jsdk_joint_get_device_family(a->joint);
+    }
 
     if (a->o.json) {
         cli_json_t j;
@@ -701,6 +714,9 @@ static int cmd_err(cli_app_t *a)
         cli_json_i64(&j, "controller_error", (long long)f.controller_error);
         cli_json_i64(&j, "system_error", (long long)f.system_error);
         cli_json_i64(&j, "axis_error", (long long)f.axis_error);
+        cli_json_str(&j, "fault_bitmap",
+                     fam == (int)JSDK_DEVFAMILY_CYBERBEAST_MIT ? "mit"
+                     : fam == (int)JSDK_DEVFAMILY_ODRIVE ? "odrive" : "unknown");
         cli_json_finish(&j);
     } else {
         static const char *names[6] = { "motor", "encoder", "sensorless",
@@ -708,19 +724,34 @@ static int cmd_err(cli_app_t *a)
         const uint32_t vals[6] = { f.motor_error, f.encoder_error,
                                    f.sensorless_error, f.controller_error,
                                    f.system_error, f.axis_error };
+        int mit_bits = (fam == (int)JSDK_DEVFAMILY_CYBERBEAST_MIT);
+        int odrv_bits = (fam == (int)JSDK_DEVFAMILY_ODRIVE);
         unsigned i;
 
-        cli_fprintf(a->out, "节点 %u 错误明细:\n", (unsigned)a->o.node);
+        cli_fprintf(a->out, "节点 %u 错误明细（位图: %s）:\n", (unsigned)a->o.node,
+                    mit_bits ? "mit FAULT_*"
+                    : odrv_bits ? "odrive Axis::Error"
+                    : "未知（未取得描述符，下面只给原始值）");
         out_kv(a, "mit_err", "%u (%s)", (unsigned)f.mit_err,
                jsdk_joint_error_string(f.mit_err));
         out_kv(a, "hb_flags", "0x%02X", (unsigned)f.hb_flags);
         for (i = 0u; i < 6u; ++i) {
             unsigned bit = 0u;
-            const char *first = jsdk_axis_error_first(vals[i], &bit);
+            const char *first = mit_bits ? jsdk_mit_fault_first(vals[i], &bit)
+                              : odrv_bits ? jsdk_axis_error_first(vals[i], &bit)
+                              : NULL;   /* 不知道家族 ⇒ 不猜 */
+            int named = (first != NULL);
+
+            /* ⚠ 只有**值为 0** 才能说“无错误”：家族未知时 first 恒为 NULL，
+               拿它当“无错误”会把一个真在故障的位图报成健康。 */
+            if (!first) {
+                if (vals[i] == 0u) first = "无错误";
+                else if (!mit_bits && !odrv_bits) first = "（家族未知，未解码）";
+                else first = "（未知位）";
+            }
             cli_fprintf(a->out, "  %-22s 0x%08lX  %s\n", names[i],
-                    (unsigned long)vals[i],
-                    first ? first : "无错误");
-            if (first) cli_fprintf(a->out, "  %-22s           bit %u\n", "", bit);
+                    (unsigned long)vals[i], first);
+            if (named) cli_fprintf(a->out, "  %-22s           bit %u\n", "", bit);
         }
     }
     return CLI_EXIT_OK;
@@ -1782,6 +1813,33 @@ static int cmd_estop(cli_app_t *a)
  * 收到 Ctrl-C 时先 hold_position 再 disable 再退出（顺序不能反：
  * 先停发控制帧会直接触发设备的 break_timeout 保护）。
  */
+/* 使能/失能序列的等待预算（墙钟）：一次心跳（100 ms）+ 两个周期足够；
+   超时就**如实报失败**，绝不假报成功。 */
+#define CLI_MIT_SEQ_WAIT_MS 1500u
+
+static int pred_enabled(const jsdk_joint_t *j)  { return jsdk_joint_is_enabled(j); }
+static int pred_disabled(const jsdk_joint_t *j) { return !jsdk_joint_is_enabled(j); }
+
+/**
+ * 推进 SDK 直到谓词为真或超时。**按墙钟计时，不按迭代次数**：
+ * 真机 slcan 上 2000 次 `poll` 可能只过了几毫秒，而 disable 序列第 1 步要等
+ * 2 ms、第 3 步要等一次心跳（100 ms）—— 按次数等会在设备仍闭环时“确认成功”。
+ */
+static int cli_wait_until(cli_app_t *a, int (*pred)(const jsdk_joint_t *),
+                          unsigned timeout_ms)
+{
+    uint32_t t0 = a->sdk_hal.now_ms(a->sdk_hal.user);
+
+    while (!pred(a->joint)) {
+        if ((uint32_t)(a->sdk_hal.now_ms(a->sdk_hal.user) - t0) >= timeout_ms) {
+            return 0;
+        }
+        jsdk_context_poll(a->ctx, 0u);
+        (void)cli_sleep_ms(2u);
+    }
+    return 1;
+}
+
 static int cmd_mit(cli_app_t *a)
 {
     jsdk_joint_config_snapshot_t snap;
@@ -1830,14 +1888,7 @@ static int cmd_mit(cli_app_t *a)
 
     /* --- 使能 --- */
     jsdk_joint_request_enable(a->joint, JSDK_MODE_MIT);
-    {
-        unsigned spin = 0u;
-        while (!jsdk_joint_is_enabled(a->joint) && spin < 4000u) {
-            jsdk_context_poll(a->ctx, 0u);
-            spin++;
-        }
-    }
-    if (!jsdk_joint_is_enabled(a->joint)) {
+    if (!cli_wait_until(a, pred_enabled, CLI_MIT_SEQ_WAIT_MS)) {
         cli_fprintf(a->err, "jsdk-cli: 使能失败 —— %s\n", jsdk_context_last_error(a->ctx));
         return CLI_EXIT_FAIL;
     }
@@ -1894,16 +1945,19 @@ static int cmd_mit(cli_app_t *a)
     jsdk_joint_hold_position(a->joint);
     jsdk_context_poll(a->ctx, 0u);
     jsdk_joint_request_disable(a->joint);
-    {
-        unsigned spin = 0u;
-        while (jsdk_joint_is_enabled(a->joint) && spin < 4000u) {
-            jsdk_context_poll(a->ctx, 0u);
-            spin++;
-        }
+    if (!cli_wait_until(a, pred_disabled, CLI_MIT_SEQ_WAIT_MS)) {
+        /* ⚠ 不能像旧版那样无条件打印“已 disable”：真机实测 busy-poll 2000 次
+           只过了几毫秒，设备仍在闭环，而输出说已停。这里如实报失败。 */
+        cli_fprintf(a->err,
+            "jsdk-cli: 警告：disable 未确认（%u ms 内关节仍报告使能）：%s\n"
+            "          已停止发控制帧；若设备武装了 break_timeout，它会在超时后"
+            "自行把指令归零。请复查状态（health）。\n",
+            (unsigned)CLI_MIT_SEQ_WAIT_MS, jsdk_context_last_error(a->ctx));
+        return CLI_EXIT_FAIL;
     }
 
     if (!a->o.json) {
-        cli_fprintf(a->out, "MIT 结束：已 hold_position 并 disable（%lu ms 实际运行）\n",
+        cli_fprintf(a->out, "MIT 结束：已 hold_position 并确认 disable（%lu ms 实际运行）\n",
                 (unsigned long)elapsed);
     }
     return CLI_EXIT_OK;

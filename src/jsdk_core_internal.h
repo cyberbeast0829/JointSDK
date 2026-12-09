@@ -191,6 +191,23 @@ typedef enum {
                                             *   `tau_max / torque_constant` 只在旧固件上
                                             *   恰好等于 `I_MAX × GR`。未置位的家族仍用
                                             *   `cb_mit_response_max_current()`。 */
+#define JSDK_PF_MIT_SCALE_ZERO_FALLBACK 0x400u
+                                            /**< MIT 词汇：MIT 位域量程端点读到 **0** 时，
+                                            *   按固件 `cb_mit_range()` 的线上常量兜底
+                                            *   （固件 1.0.7 起）：
+                                            *     pos_max = (p_max > 0) ? p_max : **12.5**
+                                            *     vel/kp/kd = (x > 0) ? x : **1.0**
+                                            *
+                                            *   出厂 `config.p_max = 0` 的语义是
+                                            *   "关闭软限位"（见 `ml_pos_cmd_range()`），
+                                            *   它不能兼任 16-bit 位置位域的满量程。
+                                            *   ⇒ 主站**必须**同规则兜底，否则跨度为 0
+                                            *   （编出来全是 0）或被标定校验拒绝。
+                                            *   ⚠ 固件 1.0.6 及更早把 0 兜底成 **1.0 rad**；
+                                            *   而行为改动没有伴随版本号变化（1.0.5 里
+                                            *   两种行为都存在），**不能靠版本号判断** ——
+                                            *   按当前契约（12.5）兜底，老固件请用
+                                            *   `cfg.mit_max_pos` 显式给值。 */
 /** 该 MsgType 对本关节是否刷新固件超时（profile 感知版）。 */
 int jsdk_joint__feeds_watchdog(const jsdk_joint_t *j, uint8_t msgtype);
 

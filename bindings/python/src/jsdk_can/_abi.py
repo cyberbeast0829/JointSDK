@@ -725,6 +725,9 @@ _FUNCS: dict[str, tuple[list, object]] = {
     "jsdk_joint_error_string": ([c_uint8], c_char_p),
     "jsdk_axis_error_first": ([c_uint32, POINTER(c_int)], c_char_p),
     "jsdk_axis_error_bit_name": ([c_int], c_char_p),
+    # MIT 扁平词汇的原始故障位图（foc.h 的 FAULT_*；与 ODrive 的位号不同）
+    "jsdk_mit_fault_first": ([c_uint32, POINTER(c_int)], c_char_p),
+    "jsdk_mit_fault_bit_name": ([c_int], c_char_p),
     "jsdk_hb_error_bit_name": ([c_int], c_char_p),
     "jsdk_can_axis_state_name": ([c_uint8], c_char_p),
     "jsdk_joint_describe_fault": ([c_void_p, POINTER(ctypes.c_char), c_size_t],

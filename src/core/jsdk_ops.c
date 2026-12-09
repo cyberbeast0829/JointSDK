@@ -895,7 +895,15 @@ jsdk_status_t jsdk_joint_fault_reset_wait(jsdk_joint_t *j, uint32_t timeout_ms)
     jsdk_joint__refresh_state(j);
 
     if (cleared) {
-        if (j->fb.err_code != 0u || j->fb.hb_error != 0u) {
+        /*
+         * 六个位图全 0 是**权威读数**；`err_code` / `hb_error` 只是上一帧的派生
+         * 摘要。设备清完故障后停在 MENU，不会再发带错的 MIT 响应/心跳来刷新它们，
+         * 保留旧快照会让 `is_fault()` 在真正清干净之后继续报“有故障”
+         * （真机实测：清完 ESTOP 后 `err_name` 仍挂着 CAN_TIMEOUT）。
+         */
+        int stale_summary = (j->fb.err_code != 0u || j->fb.hb_error != 0u);
+
+        if (stale_summary) {
             jsdk_ctx_seterr(j->ctx,
                 "faults cleared%s; note mit_err=0x%08lX hb=0x%02X are stale snapshots "
                 "from the last frame, not a live fault",
@@ -906,6 +914,8 @@ jsdk_status_t jsdk_joint_fault_reset_wait(jsdk_joint_t *j, uint32_t timeout_ms)
                             wrote_latch
                                 ? " (CLEAR_ERRORS + axis error endpoint write)" : "");
         }
+        j->fb.err_code  = 0u;
+        j->fb.hb_error  = 0u;
         return JSDK_OK;
     }
 

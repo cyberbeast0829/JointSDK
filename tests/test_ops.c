@@ -403,6 +403,23 @@ static void test_fault_text(void)
     CHECK(jsdk_axis_error_bit_name(1u) == NULL);        /* 固件未定义 → 不编名字 */
     CHECK(jsdk_axis_error_bit_name(21u) == NULL);
 
+    /* MIT 词汇的原始故障位图（foc.h 的 FAULT_*）：**不是** ODrive 的位号。
+       7/8 是固件 1.1.1 / 1.1.2 新增的保护位；用 ODrive 表会分别读成
+       SENSORLESS_ESTIMATOR_FAILED / ENCODER_FAILED。 */
+    CHECK_STR(jsdk_mit_fault_bit_name(0u), "BUS_OVERVOLTAGE");
+    CHECK_STR(jsdk_mit_fault_bit_name(7u), "STALL");
+    CHECK_STR(jsdk_mit_fault_bit_name(8u), "OVERLOAD");
+    CHECK(jsdk_mit_fault_bit_name(9u) == NULL);
+    {
+        unsigned bit = 99u;
+
+        CHECK_STR(jsdk_mit_fault_first(1u << 8, &bit), "OVERLOAD");
+        CHECK_EQ(bit, 8u);
+        bit = 99u;
+        CHECK(jsdk_mit_fault_first(0u, &bit) == NULL);
+        CHECK_EQ(bit, 0u);
+    }
+
     {
         unsigned bit = 99u;
         const char *nm;
@@ -464,6 +481,26 @@ static void test_fault_text(void)
 
         CHECK_EQ(jsdk_joint_describe_fault(NULL, buf, sizeof buf), 0);
         fx_close(&fx);
+    }
+
+    /*
+     * 家族**未解析**（连描述符都没有）⇒ 位图语义未知，**不猜**：
+     * 0x100 在 MIT 词汇里是 FAULT_OVERLOAD，在 ODrive 表里是 ENCODER_FAILED。
+     * 两个名字都不能出现，只能给原始值。
+     */
+    {
+        fix_t fx;
+        char   buf[256];
+
+        if (fx_open(&fx, "0:id=1,hb=10,timeout=30000,fd", 1u) == 0) {
+            CHECK_EQ(jsdk_joint_get_device_family(fx.j), JSDK_DEVFAMILY_AUTO);
+            fx.j->fb.axis_error = 1u << 8;
+            CHECK(jsdk_joint_describe_fault(fx.j, buf, sizeof buf) > 0);
+            CHECK(strstr(buf, "0x00000100") != NULL);
+            CHECK(strstr(buf, "ENCODER_FAILED") == NULL);
+            CHECK(strstr(buf, "OVERLOAD") == NULL);
+            fx_close(&fx);
+        }
     }
 }
 
@@ -2862,11 +2899,17 @@ static void test_fault_reset_fallback(void)
     CHECK_EQ(jsdk_joint_is_fault(fx.j), 0);               /* 缓存也刷新了 */
     printf("      recovery: CLEAR_ERRORS dropped, write-back + re-query cleared it\n");
 
-    /* ③ 反例：连回退的 `0x45`/写 0 都堵死时，必须**如实报仍有故障**，不能假成功 */
+    /*
+     * ③ 反例：`CLEAR_ERRORS` 被丢、**且**没有可写的错误位端点（MIT 词汇就是这样，
+     *    它只能靠 CLEAR_ERRORS）⇒ 必须如实报仍有故障，不能假成功。
+     *    ⚠ 早先这里只丢 `PARAM_WRITE`：那条用例掩盖了“未使能时 CLEAR 根本不发”
+     *    的缺陷（见 ④），因为回退写 0 把设备清干净了、看起来一切正常。
+     */
     fx.sim->nodes[0].error_axis |= SIM_ERR_CAN_BUS_FAILED;
     { jsdk_fault_info_t fi; (void)jsdk_joint_query_error_detail(fx.j, &fi); }
     fx.j->fb.axis_error = fx.j->fault.axis_error;
-    fx.drop_msgtype   = (uint8_t)CB_MSG_PARAM_WRITE;      /* 回退写 0 也被丢 */
+    fx.j->ep_error_latch = 0u;                            /* 无回退端点 */
+    fx.drop_msgtype   = (uint8_t)CB_MSG_CLEAR_ERRORS;
     fx.drop_msgtype_n = 1000u;
     CHECK_EQ(jsdk_joint_fault_reset_wait(fx.j, 300u), JSDK_ERR_PROTOCOL);
     CHECK(strstr(jsdk_context_last_error(fx.ctx), "still reports a fault") != NULL);
@@ -2884,9 +2927,47 @@ static void test_fault_reset_fallback(void)
     CHECK_EQ(jsdk_joint_is_fault(fx.j), 1);          /* 旧判据会误判“还有故障” */
     CHECK_EQ(jsdk_joint_fault_reset_wait(fx.j, 300u), JSDK_OK);
     CHECK(strstr(jsdk_context_last_error(fx.ctx), "stale snapshot") != NULL);
-    fx.j->fb.err_code = 0u;
-    fx.j->fb.hb_error = 0u;
+    /* 0x45 六位图全 0 是权威读数 ⇒ 派生摘要必须被清掉，否则 is_fault() 在
+       真正清干净之后还报“有故障”。这里是**断言**，不是手工兜底。 */
+    CHECK_EQ(fx.j->fb.err_code, 0u);
+    CHECK_EQ(fx.j->fb.hb_error, 0u);
+    CHECK_EQ(jsdk_joint_is_fault(fx.j), 0);
     printf("      stale err_code/hb snapshots no longer block the verdict\n");
+
+    /*
+     * ④ **未使能**（`tx_active == 0`）+ MIT 词汇（没有可写错误位端点）：
+     *    `CLEAR_ERRORS` 是唯一清故障的路径，序列必须照常跑。
+     *    真机实测（1.1.2 + ESTOP 锁存）：`cycle_end` 的“没使能过就不发帧”
+     *    守卫曾把 `faultreset_pending` 一起跳过 ⇒ 一个帧都不发，2 s 后报
+     *    “device still reports a fault”，而同样 3 条 CLEAR_ERRORS 手工发出去
+     *    立刻就清了。
+     */
+    {
+        fix_t m;
+
+        if (fx_open(&m, "0:id=1,hb=0,timeout=30000,fd", 1u) == 0) {
+            (void)sim_set_desc(m.sim, g_json_mit, (uint32_t)g_json_mit_len, 0x1234u);
+            m.sim->nodes[0].mit_tau_max = 5.0f;
+            m.sim->nodes[0].cur_fs_imax_gr = 1u;
+            m.sim->nodes[0].mit_max_pos = 0.0f;      /* 真机出厂默认 */
+            if (fx_configure(&m) == 0) {
+                (void)count_tx(&m, 0u, 0);           /* 清空发送捕获队列 */
+                m.sim->nodes[0].error_axis |= SIM_ERR_CAN_BUS_FAILED;
+
+                CHECK_EQ(jsdk_joint_is_enabled(m.j), 0);
+                CHECK_EQ(jsdk_joint_fault_reset_wait(m.j, 500u), JSDK_OK);
+                CHECK_EQ(m.sim->nodes[0].error_axis, 0u);
+                CHECK(count_tx(&m, (uint8_t)CB_MSG_CLEAR_ERRORS, 0) > 0u);
+                printf("      idle MIT joint: CLEAR_ERRORS is actually sent\n");
+            } else {
+                printf("      FATAL: configure(mit) failed\n");
+                g_fail++; g_checks++;
+            }
+            fx_close(&m);
+        } else {
+            printf("      FATAL: mit fixture failed\n"); g_fail++; g_checks++;
+        }
+    }
 
     fx_close(&fx);
 }
@@ -2902,9 +2983,12 @@ static void test_mit_profile(void)
         printf("      FATAL: fixture failed\n"); g_fail++; g_checks++; return;
     }
     /* 复刻真机默认：`config.mit_tau_max` = 5.0 N·m（与 i_max × kt × gr 无关），
-       且响应电流标度用固件语义 `cur = I_MAX × GR`。 */
+       且响应电流标度用固件语义 `cur = I_MAX × GR`。
+       `config.p_max = 0` 也是真机出厂默认：**软限位关闭**，但 MIT 16-bit 位置
+       位域仍须按固件 `cb_mit_range()` 的 ±12.5 rad 编解码（1.0.7 起）。 */
     fx.sim->nodes[0].mit_tau_max = 5.0f;
     fx.sim->nodes[0].cur_fs_imax_gr = 1u;
+    fx.sim->nodes[0].mit_max_pos = 0.0f;
     if (sim_set_desc(fx.sim, g_json_mit, (uint32_t)g_json_mit_len, 0x1234u) != 0) {
         printf("      FATAL: sim_set_desc(mit) failed\n"); g_fail++; g_checks++;
         fx_close(&fx); return;
@@ -2921,6 +3005,12 @@ static void test_mit_profile(void)
     CHECK(fx.j->range.kp_max > 0.0f);
     CHECK(fx.j->range.kd_max > 0.0f);
     CHECK(fx.j->calibrated == 1u);
+
+    /* `config.p_max = 0`（软限位关闭）时按固件的线上常量兜底 —— 不能取 0，
+       否则位置位域跨度为 0（编出来全是 0）且 `calib_is_sane()` 会把关节判成
+       未标定（这也是 2026-11 固件把默认值改成 0 之后最直接的一次回归）。 */
+    CHECK_NEAR(fx.j->range.pos_max, 12.5, 1e-6);
+    CHECK((fx.j->status_flags & JSDK_JF_SCALE_FALLBACK) != 0);
 
     /* --- 固件 2026-11 修订的回归点 ---------------------------------------
      * ① tau_max = `config.mit_tau_max`（MIT 力矩位域的**线上满量程**），
@@ -3068,6 +3158,19 @@ static void test_mit_profile(void)
         CHECK((fx.j->status_flags & JSDK_JF_ZERO_PENDING_REBOOT) == 0u);
     }
 
+    /* 32-bit 原始位图必须按 **MIT** 位表取名：STALL 是 bit 7（ODrive 的表里
+       bit 7 = SENSORLESS_ESTIMATOR_FAILED，用错表会把堵转诊断带偏）。 */
+    {
+        char buf[256];
+
+        fx.j->fb.axis_error = 1u << 7;          /* controller.fault: FAULT_STALL */
+        CHECK(jsdk_joint_describe_fault(fx.j, buf, sizeof buf) > 0);
+        CHECK(strstr(buf, "(STALL)") != NULL);
+        CHECK(strstr(buf, "SENSORLESS_ESTIMATOR_FAILED") == NULL);
+        printf("      %s\n", buf);
+        fx.j->fb.axis_error = 0u;
+    }
+
     fx_close(&fx);
 
     /* 强制 ODRIVE 家族 → 必须 NOT_FOUND（不得静默回退到 MIT）。 */
@@ -3117,6 +3220,28 @@ static void test_mit_profile(void)
             fx_close(&f3);
         } else {
             printf("      FATAL: third fixture failed\n"); g_fail++; g_checks++;
+        }
+    }
+
+    /*
+     * 反例：ODrive 词汇**没有**这条兜底契约（`mit_max_pos = 0` 就是非法量程）。
+     * 必须显式拒绝（`SCALE_INVALID`），不能静默换成 12.5 —— 否则会把
+     * “设备配置有问题”掩盖成“能跑”。
+     */
+    {
+        fix_t f4;
+
+        if (fx_open(&f4, "0:id=1,hb=0,timeout=30000,fd", 1u) == 0) {
+            f4.sim->nodes[0].mit_max_pos = 0.0f;
+            CHECK(fx_configure(&f4) != 0);        /* 量程非法 ⇒ configure 失败 */
+            CHECK_EQ(f4.j->calibrated, 0u);
+            CHECK((f4.j->status_flags & JSDK_JF_SCALE_INVALID) != 0u);
+            CHECK((f4.j->status_flags & JSDK_JF_SCALE_FALLBACK) == 0u);
+            CHECK_NEAR(f4.j->range.pos_max, 0.0, 1e-9);
+            printf("      ODrive mit_max_pos=0 stays invalid (no silent fallback)\n");
+            fx_close(&f4);
+        } else {
+            printf("      FATAL: fourth fixture failed\n"); g_fail++; g_checks++;
         }
     }
 }

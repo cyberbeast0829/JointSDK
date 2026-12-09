@@ -216,8 +216,14 @@ void jsdk_joint__on_mit_response(jsdk_joint_t *j, const uint8_t *data, uint8_t l
     j->fb.pos        = (double)r.pos;
     j->fb.vel        = (double)r.vel;
     j->fb.current_A  = (double)r.current;
+    /*
+     * 估算：电流 → 电机端力矩 → 输出端。用的是 `config.kt`。
+     * ⚠ 固件 1.0.7 起 MTPA（`config.enable_mtpa`，默认关）会让等效力矩常数
+     *   `kt_eff > kt`（含磁阻分量）；开启后本估算会**偏低**，精确值读端点
+     *   `telemetry.torque` / `telemetry.current_kt_eff`（RT 路径不额外发帧）。
+     */
     j->fb.torque_Nm  = (double)r.current * (double)j->torque_constant
-                     * (double)j->gear_ratio;   /* 估算：电流→电机端力矩→输出端 */
+                     * (double)j->gear_ratio;
     j->fb.t_motor_C  = (double)r.motor_temp_c;
     j->fb.t_fet_C    = (double)r.mos_temp_c;
     j->fb.err_code   = r.err_code;
@@ -310,6 +316,7 @@ void jsdk_joint__on_current_a(jsdk_joint_t *j, double iq_a)
 {
     if (!jsdk_joint_check(j)) return;
     j->fb.current_A = iq_a;
+    /* 同 `on_mit_response()`：MTPA 开启时 `kt_eff > config.kt`，估算偏低。 */
     j->fb.torque_Nm = iq_a * (double)j->torque_constant * (double)j->gear_ratio;
     touch_feedback(j, j->ctx ? j->ctx->now_ms : 0u);
     jsdk_joint__refresh_state(j);
@@ -1054,8 +1061,18 @@ void jsdk_joint__cycle_end_all(jsdk_context_t *ctx)
         /* 量程未标定 → 不发任何控制帧（§6.10：绝不用错误量程算出错误力矩） */
         if (!j->calibrated) continue;
 
-        /* 还没使能过 → 绝不替客户发帧（见 tx_active 的说明） */
-        if (!j->tx_active && !j->enable_pending) { j->hold_requested = 0u; continue; }
+        /*
+         * 还没使能过 → 绝不替客户发帧（见 tx_active 的说明）。
+         * ⚠ 但 **fault-reset 必须例外**：它本来就是给“锁了故障、现在静止/未使能”
+         *   的关节用的（最常见场景：ESTOP 后在 MENU 里）。真机实测：漏掉这一项，
+         *   `fault-reset` 一个帧都不发，2 s 后报 "device still reports a fault"，
+         *   而同样的 CLEAR_ERRORS 手工发 3 次就能清。STOP_MOTOR/CLEAR_ERRORS
+         *   都不产生力矩，放行是安全的。
+         */
+        if (!j->tx_active && !j->enable_pending && !j->faultreset_pending) {
+            j->hold_requested = 0u;
+            continue;
+        }
 
         /* 本周期已经发过（例如已经用广播帧驱动过这个关节） → 不重复发单播 */
         if (j->sent_cycle) { j->hold_requested = 0u; continue; }

@@ -816,6 +816,13 @@ MCU 客户**看不到**这一节：他们按 §1 自己实现 `jsdk_can_hal_t`�
   线接反 / 无终端电阻 / 波特率不符。
 - `jsdk_hal_slcan_fd_frames()`：`rx_fd == 0` 而 `tx_fd > 0` 通常说明**对端在按
   Classic 回**或适配器没进 FD 模式 —— 比“反馈解析不出来”早一步指出现场问题。
+- **关节自己的 USB CDC 也能当 slcan 适配器**（固件 1.1.0 起，`config.usb_proto = 1`
+  为**出厂默认**，CANable 2.0 兼容，VID:PID = `0x16D0:0x117E`）：
+  `jsdk-cli --if slcan --channel COMx scan` 直连即可，不需要第二块适配器。
+  ⚠ 这个“适配器”会**校验** `S<n>`：与设备当前 `config.can_baud` 不符时回 `BEL`
+  并**关闭通道**（`telemetry.slcan_baud_reject` 计数）。classic 默认 1 Mbps →
+  用 `S8`（=`--bitrate 1000000`）或干脆不给 `--bitrate`。FD 模式只认 `Y2`/`Y5`
+  （2/5 Mbps），其它值同样 `BEL`。
 - **打开失败要说清楚原因**：失败时没有句柄可挂诊断信息，所以原因记在
   `jsdk_hal_slcan_last_open_error()`（静态缓冲，每次 `open()` 重置）。`jsdk-cli`
   失败时会多打一行 `原因：…`，例如 Linux 上忘了 `sudo`：

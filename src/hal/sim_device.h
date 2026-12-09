@@ -53,6 +53,14 @@ extern "C" {
 #define SIM_GEAR_RATIO_DEFAULT       16.0f
 #define SIM_TORQUE_CONST_DEFAULT     0.0385f
 #define SIM_MIT_POS_DEFAULT          12.5f
+/**
+ * `p_max <= 0`（软限位关闭，固件出厂默认）时 MIT 16-bit 位置位域的线上量程。
+ *
+ * ⚠ 与 `SIM_MIT_POS_DEFAULT` 是**两个不同用途**的值：前者是端点默认值（12.5），
+ *   后者是固件 `cb_mit_range()` 在 `P_MAX = 0` 时的**兜底常量**（1.0.7 起 = 12.5）。
+ *   两者数值相同纯属约定（stock MIT/cheetah 的 P_MAX），语义不同。
+ */
+#define SIM_MIT_POS_ZERO_FALLBACK    12.5f
 #define SIM_MIT_VEL_DEFAULT          65.0f
 #define SIM_MIT_KP_DEFAULT           500.0f
 #define SIM_MIT_KD_DEFAULT           5.0f

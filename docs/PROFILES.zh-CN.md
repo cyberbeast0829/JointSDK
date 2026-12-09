@@ -60,7 +60,7 @@ jsdk_joint_set_device_family(j, JSDK_DEVFAMILY_ODRIVE);   /* configure() 之前 
 | `GEAR` | `axis0.motor.config.gear_ratio` | `config.gr` |
 | `TCONST` | `axis0.motor.config.torque_constant` | `config.kt` |
 | `CURLIM` | `axis0.motor.config.current_lim` | `config.i_max` |
-| `POS_MAX` | `axis0.controller.config.mit_max_pos` | `config.p_max` |
+| `POS_MAX` | `axis0.controller.config.mit_max_pos` | `config.p_max`（**0 = 软限位关闭** ⇒ 位置位域按 ±12.5 rad） |
 | `VEL_MAX` | `axis0.controller.config.mit_max_vel` | `config.v_max` |
 | `TAU_MAX` | `axis0.controller.config.mit_max_torque` | `config.mit_tau_max`（**0 = 派生**） |
 | `KP_MAX` / `KD_MAX` | `…mit_max_kp` / `…mit_max_kd` | `config.kp_max` / `config.kd_max` |
@@ -79,6 +79,7 @@ jsdk_joint_set_device_family(j, JSDK_DEVFAMILY_ODRIVE);   /* configure() 之前 
 | `TAU_FS_ZERO_DERIVES` | 力矩满量程端点读到 **0** = 固件旧行为 ⇒ 派生 `cur_lim × kt × gear` | MIT |
 | `TAU_MAX_DERIVED` | **没有**端点时 `tau_max = cur_lim × kt × gear` | MIT（更老的固件） |
 | `MIT_CUR_FS_IMAX_GR` | MIT **响应帧**电流满量程 = `cur_lim × gear`（固件 `cur_max = I_MAX × GR`） | MIT |
+| `MIT_SCALE_ZERO_FALLBACK` | MIT 位域量程端点读到 **0** ⇒ 按固件 `cb_mit_range()` 兜底（`p_max` → **12.5 rad**；`v/kp/kd` → **1.0**），并置 `JSDK_JF_SCALE_FALLBACK` | MIT（固件 1.0.7 起） |
 | `WD_FEEDS_CURRENT` | `0x04 CURRENT` 也刷新固件超时 | MIT |
 | `HAS_HOME` | `requested_state` 支持 HOMING(11) | ODrive |
 | `ACTION_CALIBRATE` | 标定走 `action.calibrate` | MIT |
@@ -128,6 +129,15 @@ jsdk_joint_set_device_family(j, JSDK_DEVFAMILY_ODRIVE);   /* configure() 之前 
   上位机必须读同一端点后按同一值编解码。
 - **MIT 响应帧的电流满量程是另一个值**（`i_max × gr`，见 `MIT_CUR_FS_IMAX_GR`）：
   不要再按 `tau_max / torque_constant` 反推，两者被拆开后会让电流读数整体缩放而不报错。
+- **`config.p_max` 的 `0` 不是量程**：出厂默认 `p_max = p_min = 0` = **关闭软限位**，
+  而 16-bit 位置位域仍按固件常量 **±12.5 rad** 编解码（`MIT_SCALE_ZERO_FALLBACK`）。
+  固件 1.0.6 及更早用的是 **1.0 rad**，且改行为**没有**改版本号（1.0.5 两种都有）
+  ⇒ 不能靠版本判断；接老固件时用 `jsdk_joint_config_t::mit_max_pos` 显式给值。
+  另外 `v_max / kp_max / kd_max = 0` 时固件按 **1.0** 编解码，SDK 同规则兜底。
+- **MIT 词汇的 `0x45` 原始位图不是 ODrive 的 `Axis::Error`**：`controller.fault`
+  位 0..8 = 母线过压 / 相过流 / 急停 / 位置跟随 / 母线欠压 / MOS 过温 / 电机过温 /
+  **STALL** / **OVERLOAD**；`jsdk_joint_describe_fault()` 已按家族选表
+  （`jsdk_mit_fault_bit_name()`）。
 - **MIT 固件的 `config.kt` 默认是 1.0（占位值）**：拓扑能跑，但物理力矩数值不可信，
   上机前要标定或写入真实值。
 - **MIT 的 CAN 超时不锁存**：超时只 `zero_commands()`，轴仍在闭环，但 MIT 响应的

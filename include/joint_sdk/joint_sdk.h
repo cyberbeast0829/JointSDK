@@ -277,8 +277,9 @@ typedef enum {
  * | `ODRIVE` | `axis0.motor.config.*` 等 | `axis0.current_state` | `requested_state = 3/11` |
  * | `CYBERBEAST_MIT` | 扁平 `config.*` / `action.*` | MIT 响应/心跳 nibble | `action.calibrate` |
  *
- * `AUTO` 只用于**输入**（`jsdk_joint_set_device_family()` 的默认值 = 按描述符自动
- * 识别），`jsdk_joint_get_device_family()` 永远不会返回它。
+ * `AUTO` 主要用于**输入**（`jsdk_joint_set_device_family()` 的默认值 = 按描述符
+ * 自动识别）。`jsdk_joint_get_device_family()` 在描述符解析完成后不会返回它；
+ * 只有在**描述符还没有**而无法判定时才会返回 `AUTO`（此时调用方不得猜位图语义）。
  *
  * @note 新增家族（例如 moteus）时**只追加枚举值**，并在
  *       `src/core/jsdk_profile.c` 的候选路径表里追加一行；L3 其余代码只读能力位。
@@ -326,6 +327,19 @@ typedef enum {
                                               取决于累计了多少圈 —— 实测两种都出现过。
                                               ⇒ 要位置从 0 开始需重启设备
                                               （SDK **不会**自动重启）。 */
+
+#define JSDK_JF_SCALE_FALLBACK  0x0200u
+                                         /**< MIT 词汇的 MIT 位域量程端点读到 **0**，
+                                              已按固件 `cb_mit_range()` 的线上常量兜底
+                                              （固件 1.0.7 起的契约，主站必须同规则）：
+                                                - `config.p_max == 0` ⇒ **软限位关闭**
+                                                  （出厂默认），16-bit 位置位域按
+                                                  ±12.5 rad 编解码；
+                                                - `v_max / kp_max / kd_max == 0` ⇒ 按 1.0。
+                                              未置位 = 至少一个量程真的读到了正值。
+                                              ⚠ 兜底是**设备真实行为**，不是猜测；但
+                                              “软限位关闭”意味着超出 ±12.5 rad 的目标会被
+                                              线上钳位（不是限位保护）。 */
 
 /* ==========================================================================
  * 5. 不透明句柄与上下文存储
@@ -582,8 +596,12 @@ typedef struct {
        端点 ID 由运行时解析的 JSON 描述符提供（见 §18），无内置表；
        具体候选路径见 `jsdk_joint_get_device_family()` 与 docs/PROFILES.zh-CN.md。 */
     float gear_ratio;               /**< 齿比（ODrive: …gear_ratio；MIT: config.gr） */
-    float mit_max_pos;              /**< 单位：rad（输出端；MIT: config.p_max） */
-    float mit_max_vel;              /**< 单位：rad/s（输出端；MIT: config.v_max） */
+    float mit_max_pos;              /**< 单位：rad（输出端）。
+                                         ODrive: `axis0.controller.config.mit_max_pos`；
+                                         MIT: `config.p_max` —— **0 = 软限位关闭**
+                                         （固件出厂默认），此时位置位域按 ±12.5 rad
+                                         编解码（SDK 自动兜底，见 `JSDK_JF_SCALE_FALLBACK`）。 */
+    float mit_max_vel;              /**< 单位：rad/s（输出端；MIT: config.v_max，0 ⇒ 1.0） */
     float mit_max_torque;           /**< MIT **线上**力矩位域的满量程（输出端 N·m，**不是可达力矩**）。
                                          ODrive: `axis0.controller.config.mit_max_torque`（337）；
                                          MIT: `config.mit_tau_max`（读到 0 = 固件旧行为
@@ -606,7 +624,9 @@ typedef struct {
     float    gear_ratio;
     /* `mit_max_torque` = MIT 线上力矩位域满量程（输出端 N·m）：MIT 词汇即
        `config.mit_tau_max`（读到 0 时已按 i_max×kt×gr 派生）；
-       ⚠ 它是**量程**，不是可达力矩。字段顺序属于公共 ABI，不要重排。 */
+       `mit_max_pos` = 位置位域的**线上量程**：MIT 词汇 `config.p_max` 读到 0
+       （软限位关闭）时按固件规则取 ±12.5 rad，见 `JSDK_JF_SCALE_FALLBACK`；
+       ⚠ 它们都是**量程**，不是可达力矩/限位。字段顺序属于公共 ABI，不要重排。 */
     float    mit_max_pos, mit_max_vel, mit_max_torque, mit_max_kp, mit_max_kd;
     float    torque_constant;
     uint32_t node_id;
@@ -1071,9 +1091,11 @@ JSDK_API int jsdk_joint_get_can_state(const jsdk_joint_t *j);
 /**
  * 本关节**实际解析到**的设备词汇家族（`jsdk_devfamily_t`）。
  *
- * @note 在 `configure()` 之前返回 `JSDK_DEVFAMILY_AUTO`（尚未解析）。
- *       解析依据是运行时下载的 JSON 描述符里**实际存在的端点名**，不是固件版本号 ——
+ * @note 解析依据是运行时下载的 JSON 描述符里**实际存在的端点名**，不是固件版本号 ——
  *       所以同一份 SDK 可以同时接 ODrive 词汇的关节和扁平端点名的关节。
+ * @note 描述符已在手但还没跑 `configure()` 时，本函数会**只读探测**一次（不改关节
+ *       状态）：`err` 这类纯诊断命令要靠它把 `0x45` 的原始位图按正确的表解释。
+ *       描述符都还没有时返回 `JSDK_DEVFAMILY_AUTO`（此时**不要**猜位图语义）。
  */
 JSDK_API int jsdk_joint_get_device_family(const jsdk_joint_t *j);
 
@@ -1371,6 +1393,16 @@ JSDK_API jsdk_status_t jsdk_joint_query_error_detail(jsdk_joint_t *j, jsdk_fault
  *   c) **32-bit 子系统错误位图**（`jsdk_fault_info_t.*_error`，来自 0x45）——
  *      位名与固件枚举逐值对应；v8 只用到 bit 0、6..13、17..20。
  *
+ * ⚠ **两族词汇的 c) 位号不是同一套**：
+ *   - ODrive 词汇：ODrive `Axis::Error` 位号（`jsdk_axis_error_bit_name()`）；
+ *   - MIT 扁平词汇：固件把**全部**故障压进 `controller.fault`（`foc.h` 的
+ *     `FAULT_*`），0x45 的 type 0/3/4/5 都只是它的切片，位 0..8 = 母线过压 /
+ *     相过流 / 急停 / 位置跟随 / 母线欠压 / MOS 过温 / 电机过温 / 堵转 / 绕组过载
+ *     （`jsdk_mit_fault_bit_name()`）。用 ODrive 的表去解它会把 **STALL(bit 7)**
+ *     读成 `SENSORLESS_ESTIMATOR_FAILED`、把 **OVERLOAD(bit 8)** 读成
+ *     `ENCODER_FAILED` —— 两个新保护位（固件 1.1.1 / 1.1.2）都会踩到。
+ *   `jsdk_joint_describe_fault()` 已按本关节的 `dev_family` 自动选表。
+ *
  * 这三个的**语义层级**完全不同（4-bit 是摘要，32-bit 是明细），不要互相比对。
  * ------------------------------------------------------------------------ */
 
@@ -1389,6 +1421,21 @@ JSDK_API const char *jsdk_axis_error_first(uint32_t value, unsigned *bit_out);
 
 /** 32-bit 错误位名（bit 0..21）；越界或未使用位返回 NULL。 */
 JSDK_API const char *jsdk_axis_error_bit_name(unsigned bit);
+
+/**
+ * MIT 扁平词汇固件的**原始故障位图**位名（`controller.fault`，`foc.h` 的 `FAULT_*`）。
+ *
+ * ⚠ 与 `jsdk_axis_error_bit_name()` **不是同一套位**，不可混用：
+ *   bit 0 母线过压 / 1 相过流 / 2 急停 / 3 位置跟随 / 4 母线欠压 /
+ *   5 MOS 过温 / 6 电机过温 / 7 堵转（STALL）/ 8 绕组过载（OVERLOAD）。
+ *   7、8 是固件 1.1.1 / 1.1.2 才新增的保护位。
+ *
+ * @return 位名；越界或固件未定义的位返回 NULL（不编名字）。
+ */
+JSDK_API const char *jsdk_mit_fault_bit_name(unsigned bit);
+
+/** 同 `jsdk_axis_error_first()`，但用 MIT 故障位图；`value == 0` 返回 NULL。 */
+JSDK_API const char *jsdk_mit_fault_first(uint32_t value, unsigned *bit_out);
 
 /**
  * 固件 `AxisState`（0..16）的名称 —— 这是 `axis0.current_state` 的取值空间，

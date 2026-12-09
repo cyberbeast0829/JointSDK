@@ -311,6 +311,21 @@ int sim_tx_pop(sim_bus_t *b, jsdk_can_frame_t *f)
  * 应答构造
  * ======================================================================== */
 
+/**
+ * 复刻固件 `cb_mit_range()` 的 MIT 位域线上量程（固件 1.0.7 起）：
+ *   pos_max = (P_MAX > 0) ? P_MAX : 12.5   ← `p_max = 0` 只是“关闭软限位”
+ *   vel/kp/kd = (x > 0) ? x : 1.0
+ * 仿真不复刻这条兜底，就会替“按 0 编解码”的错误模型背书。
+ */
+static void sim_mit_range(const sim_node_t *n, cb_mit_range_t *r)
+{
+    r->pos_max = (n->mit_max_pos > 0.0f) ? n->mit_max_pos : SIM_MIT_POS_ZERO_FALLBACK;
+    r->vel_max = (n->mit_max_vel > 0.0f) ? n->mit_max_vel : 1.0f;
+    r->kp_max  = (n->mit_max_kp  > 0.0f) ? n->mit_max_kp  : 1.0f;
+    r->kd_max  = (n->mit_max_kd  > 0.0f) ? n->mit_max_kd  : 1.0f;
+    r->tau_max = sim_mit_tau_fs(n);
+}
+
 /** 设备 → 主站的状态上报（0x40 与各控制帧的应答都用它）*/
 static void send_mit_response(sim_bus_t *b, sim_node_t *n, uint8_t master_id)
 {
@@ -320,9 +335,7 @@ static void send_mit_response(sim_bus_t *b, sim_node_t *n, uint8_t master_id)
     uint8_t payload[8];
     uint8_t txseq;
 
-    r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
-    r.kp_max  = n->mit_max_kp;  r.kd_max  = n->mit_max_kd;
-    r.tau_max = sim_mit_tau_fs(n);
+    sim_mit_range(n, &r);
 
     /* 固件把**输出端** rad / rad/s 发出（× 2π / gear_ratio） */
     resp.pos      = n->pos_estimate * (2.0f * SIM_PI) / n->gear_ratio;
@@ -450,9 +463,7 @@ static void handle_mit(sim_bus_t *b, sim_node_t *n, const jsdk_can_frame_t *f,
     uint8_t slot;
     uint8_t master_id = (uint8_t)cb_id_source(f->id);
 
-    r.pos_max = n->mit_max_pos; r.vel_max = n->mit_max_vel;
-    r.kp_max  = n->mit_max_kp;  r.kd_max  = n->mit_max_kd;
-    r.tau_max = sim_mit_tau_fs(n);
+    sim_mit_range(n, &r);
 
     if (is_bcast) {
         if (n->node_id >= CB_MAX_BROADCAST_DEVICES) return;

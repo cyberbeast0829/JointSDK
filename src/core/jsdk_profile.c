@@ -86,6 +86,12 @@ static const jsdk_profile_path_t k_odrive_paths[] = {
  *   更老的固件没有这个端点，同一条派生路径即可覆盖。
  * ⚠ **响应帧**的电流满量程是另一个值（固件 `cur = I_MAX × GR`），见
  *   `JSDK_PF_MIT_CUR_FS_IMAX_GR`。
+ * ⚠ `config.p_max` 出厂默认 **0 = 关闭软限位**（`p_max <= p_min`），它不是
+ *   MIT 16-bit 位置位域的满量程：固件 1.0.7 起 `cb_mit_range()` 在 `p_max <= 0`
+ *   时按 **±12.5 rad** 编解码（v/kp/kd 读到 0 按 1.0）。所以这里置
+ *   `JSDK_PF_MIT_SCALE_ZERO_FALLBACK`：`calibrate_joint()` 按同一规则兜底，
+ *   否则位置位域跨度为 0、命令与反馈整体错位（1.0.5 里这个兜底曾是 1.0 rad，
+ *   而且没有版本号可区分 ⇒ 老固件用 `cfg.mit_max_pos` 显式给值）。
  * ⚠ 状态与标定也不走端点枚举：状态看 MIT 响应 / 心跳 nibble，标定写
  *   `action.calibrate`。两者都用能力位表达。
  */
@@ -131,7 +137,8 @@ static const jsdk_profile_def_t g_profiles[] = {
       JSDK_COUNT_OF(k_mit_paths),
       (uint16_t)(JSDK_PF_STATE_FROM_NIBBLE | JSDK_PF_ZERO_REQUIRES_IDLE
                  | JSDK_PF_WD_FEEDS_CURRENT | JSDK_PF_ZERO_NEEDS_BOOT
-                 | JSDK_PF_TAU_FS_ZERO_DERIVES | JSDK_PF_MIT_CUR_FS_IMAX_GR) },
+                 | JSDK_PF_TAU_FS_ZERO_DERIVES | JSDK_PF_MIT_CUR_FS_IMAX_GR
+                 | JSDK_PF_MIT_SCALE_ZERO_FALLBACK) },
 };
 
 #define JSDK_PROFILE_COUNT JSDK_COUNT_OF(g_profiles)
@@ -420,6 +427,28 @@ jsdk_status_t jsdk_joint_set_device_family(jsdk_joint_t *j, int family)
 
 int jsdk_joint_get_device_family(const jsdk_joint_t *j)
 {
+    unsigned i;
+
     if (!jsdk_joint_check(j)) return (int)JSDK_DEVFAMILY_AUTO;
-    return (int)j->dev_family;
+    if (j->dev_family != 0u) return (int)j->dev_family;
+
+    /*
+     * 还没跑 `configure()`（`dev_family == 0`）但描述符已在手时，按 AUTO 的
+     * 尝试顺序**只读探测**一次。为什么要这样：`err` 这类纯诊断命令不跑
+     * configure，而 0x45 的原始位图**按家族解释**（ODrive Axis::Error vs MIT
+     * FAULT_*），不探测就只能猜 —— 猜错会把 STALL 报成 SENSORLESS。
+     * `try_profile()` 是只读的（只填局部 set），不会改动关节状态。
+     */
+    if (!j->ctx || !j->ctx->desc_present) return (int)JSDK_DEVFAMILY_AUTO;
+    for (i = 0u; i < JSDK_PROFILE_COUNT; ++i) {
+        const jsdk_profile_def_t *d = &g_profiles[i];
+        jsdk_ep_set_t set;
+
+        if (j->family_hint != (uint8_t)JSDK_DEVFAMILY_AUTO
+            && j->family_hint != d->family) {
+            continue;
+        }
+        if (try_profile(j->ctx, j, d, &set)) return (int)d->family;
+    }
+    return (int)JSDK_DEVFAMILY_AUTO;
 }

@@ -199,7 +199,7 @@ python -c "d=open('gbk.bin','rb').read();print(d[:4].hex(' '), d.decode('gbk')[:
 | `watchdog MS` | 写 `can.config.break_timeout`。**`0` = 关闭**设备侧协议级超时检测（固件源码 `can_cyberbeast.cpp:1422` 的 `if (timeout_ms == 0) return;` 就是这条语义；旧固件把 0 当 100 ms）。输出里 `device_reports_ms` 是**独立再读一次设备**的结果，`verified:true` 才算确认到 |
 | `set-zero` | `SET_ZERO(0x61)`（当前位置设为零点）。⚠ 持久化与生效时机**看设备家族**：ODrive 当场归零、需 `save` 才持久；MIT 词汇会把零点**连 Flash 一起写**，报告位置是否立刻为 0 取决于设备内部多圈累计（不是 0 时提示 `reset`，看 `JSDK_JF_ZERO_PENDING_REBOOT`） |
 | `reset` | `RESET_DEVICE(0x64)`（软复位；重握手后才能继续） |
-| `fault-reset` | 清故障：`STOP_MOTOR` → `CLEAR_ERRORS(0x65)` → 等错误位归零（**不动电机**）。⚠ 它只能清**锁存位**：如果原因还在（典型：`enable_watchdog=true` 但 `watchdog_timeout=0` → 零容忍看门狗，CAN 一静默就置 `0x800`），错误位会**立刻回来** —— 那是正确行为，不是命令坏了；先改设备配置再重试 |
+| `fault-reset` | 清故障：`STOP_MOTOR` → `CLEAR_ERRORS(0x65)` → 等错误位归零（**不动电机**；关节**未使能/静止**时同样有效——1.1.x MIT 固件的 `CLEAR_ERRORS` 会顺带把状态机拉回 MENU 并清 `controller.fault`，真机 ESTOP 复测通过）。⚠ 它只能清**锁存位**：如果原因还在（典型：`enable_watchdog=true` 但 `watchdog_timeout=0` → 零容忍看门狗，CAN 一静默就置 `0x800`），错误位会**立刻回来** —— 那是正确行为，不是命令坏了；先改设备配置再重试 |
 
 > **`write` 的 JSON 字段与退出码（v0.27 起）**
 >
@@ -241,6 +241,10 @@ python -c "d=open('gbk.bin','rb').read();print(d[:4].hex(' '), d.decode('gbk')[:
 1. **必须 `--yes`**，缺了直接拒绝（退出码 3）。
 2. **必须 `--hold <秒>`，范围 1..60**。到期自动 `hold_position()` → `disable()`，
    即使客户忘了 Ctrl-C 也不会一直转。
+   ⚠ `disable` 现在会**按墙钟等待并确认**（最多 1.5 s：disable 序列要发安全帧、
+   等 2 ms、发 `STOP_MOTOR`、再等一次心跳报 IDLE）。确认不了就**报失败并退出 1**，
+   不再无条件打印“已 disable”——2026-12 真机复核时发现旧版的 busy-poll 可能只跑
+   几毫秒，设备仍在闭环而输出说已停。
 3. **执行前先把将发送的量与设备量程打印到 stderr**，让日志里有据可查：
 
 ```

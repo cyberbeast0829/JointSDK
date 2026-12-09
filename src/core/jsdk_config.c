@@ -357,6 +357,51 @@ static jsdk_status_t handshake_verified(jsdk_context_t *ctx, jsdk_joint_t *j)
     return JSDK_ERR_TIMEOUT;
 }
 
+/*
+ * MIT 扁平词汇的 MIT 位域线上量程兜底（固件 `cb_mit_range()`，1.0.7 起）：
+ *
+ *     pos_max = (P_MAX > 0) ? P_MAX : 12.5
+ *     vel_max = (V_MAX > 0) ? V_MAX : 1.0
+ *     kp_max  = (KP_MAX > 0) ? KP_MAX : 1.0
+ *     kd_max  = (KD_MAX > 0) ? KD_MAX : 1.0
+ *
+ * 出厂 `config.p_max = 0` 的语义是**关闭软限位**（`ml_pos_cmd_range()` 判
+ * `p_max <= p_min`），它不能兼任 16-bit 位置位域的满量程 —— 这是两件事。
+ * 主站不按同一规则兜底时：位置位域跨度为 0（编出来全是 0），而且
+ * `calib_is_sane()` 会直接把关节判成未标定。
+ */
+#define JSDK_MIT_WIRE_POS_FALLBACK   12.5f
+#define JSDK_MIT_WIRE_UNIT_FALLBACK  1.0f
+
+static void mit_scale_zero_fallback(jsdk_joint_t *j)
+{
+    uint8_t fell_back = 0u;
+
+    if ((j->profile_flags & (uint16_t)JSDK_PF_MIT_SCALE_ZERO_FALLBACK) == 0u) {
+        return;   /* 该家族没有这条契约（ODrive 的 0 就是 0，交给校验拒绝） */
+    }
+
+    if (!(j->range.pos_max > 0.0f)) {
+        j->range.pos_max = JSDK_MIT_WIRE_POS_FALLBACK;
+        fell_back = 1u;
+    }
+    if (!(j->range.vel_max > 0.0f)) {
+        j->range.vel_max = JSDK_MIT_WIRE_UNIT_FALLBACK;
+        fell_back = 1u;
+    }
+    if (!(j->range.kp_max > 0.0f)) {
+        j->range.kp_max = JSDK_MIT_WIRE_UNIT_FALLBACK;
+        fell_back = 1u;
+    }
+    if (!(j->range.kd_max > 0.0f)) {
+        j->range.kd_max = JSDK_MIT_WIRE_UNIT_FALLBACK;
+        fell_back = 1u;
+    }
+    if (fell_back) {
+        jsdk_joint_set_flags(j, (uint16_t)JSDK_JF_SCALE_FALLBACK);
+    }
+}
+
 /**
  * 从描述符解析出该关节的全部必需端点并读回标定值。
  *
@@ -401,7 +446,8 @@ static jsdk_status_t calibrate_joint(jsdk_context_t *ctx, jsdk_joint_t *j)
      *
      * 取 `current_lim`（而不是 `current_lim / 2` 之类）是因为它本身就是设备的
      * “额定/告警”电流：真机 40 A × 0.0864797 ≈ 3.459 N·m。它比固件自带的
-     * `torque_lim` 默认（2.58 N·m，见 `motor.hpp`）略大，属于合理的工作区间。
+     * `torque_lim` 默认（2026-11 起为 3.0 N·m，见 `prefs_defs.c`）略大，
+     * 属于合理的工作区间；注意 CSP/CSV 帧一旦发出就会**覆盖**这个默认值。
      *
      * 端点缺失/读失败**不阻塞 configure** —— 只是没有默认值，届时由
      * `jsdk_joint__tau_lim_to_wire_a()` 兑底并置 `JSDK_JF_TORQUE_LIM_UNSET`。
@@ -500,6 +546,9 @@ static jsdk_status_t calibrate_joint(jsdk_context_t *ctx, jsdk_joint_t *j)
         jsdk_joint_seterr(j, "read MIT kd range endpoint failed");
         return JSDK_ERR_TRANSPORT;
     }
+
+    /* MIT 词汇：0 量程不是量程（见本函数上方的 mit_scale_zero_fallback 注释）。 */
+    mit_scale_zero_fallback(j);
 
     /* --- 3. 设备侧杂项（缺失不致命；宽度按描述符，不猜） --- */
     if (j->ep_break_timeout != 0u) {

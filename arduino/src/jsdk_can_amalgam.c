@@ -2226,6 +2226,23 @@ typedef enum {
                                             *   `tau_max / torque_constant` 只在旧固件上
                                             *   恰好等于 `I_MAX × GR`。未置位的家族仍用
                                             *   `cb_mit_response_max_current()`。 */
+#define JSDK_PF_MIT_SCALE_ZERO_FALLBACK 0x400u
+                                            /**< MIT 词汇：MIT 位域量程端点读到 **0** 时，
+                                            *   按固件 `cb_mit_range()` 的线上常量兜底
+                                            *   （固件 1.0.7 起）：
+                                            *     pos_max = (p_max > 0) ? p_max : **12.5**
+                                            *     vel/kp/kd = (x > 0) ? x : **1.0**
+                                            *
+                                            *   出厂 `config.p_max = 0` 的语义是
+                                            *   "关闭软限位"（见 `ml_pos_cmd_range()`），
+                                            *   它不能兼任 16-bit 位置位域的满量程。
+                                            *   ⇒ 主站**必须**同规则兜底，否则跨度为 0
+                                            *   （编出来全是 0）或被标定校验拒绝。
+                                            *   ⚠ 固件 1.0.6 及更早把 0 兜底成 **1.0 rad**；
+                                            *   而行为改动没有伴随版本号变化（1.0.5 里
+                                            *   两种行为都存在），**不能靠版本号判断** ——
+                                            *   按当前契约（12.5）兜底，老固件请用
+                                            *   `cfg.mit_max_pos` 显式给值。 */
 /** 该 MsgType 对本关节是否刷新固件超时（profile 感知版）。 */
 int jsdk_joint__feeds_watchdog(const jsdk_joint_t *j, uint8_t msgtype);
 
@@ -3144,6 +3161,14 @@ extern "C" {
 #define SIM_GEAR_RATIO_DEFAULT       16.0f
 #define SIM_TORQUE_CONST_DEFAULT     0.0385f
 #define SIM_MIT_POS_DEFAULT          12.5f
+/**
+ * `p_max <= 0`（软限位关闭，固件出厂默认）时 MIT 16-bit 位置位域的线上量程。
+ *
+ * ⚠ 与 `SIM_MIT_POS_DEFAULT` 是**两个不同用途**的值：前者是端点默认值（12.5），
+ *   后者是固件 `cb_mit_range()` 在 `P_MAX = 0` 时的**兜底常量**（1.0.7 起 = 12.5）。
+ *   两者数值相同纯属约定（stock MIT/cheetah 的 P_MAX），语义不同。
+ */
+#define SIM_MIT_POS_ZERO_FALLBACK    12.5f
 #define SIM_MIT_VEL_DEFAULT          65.0f
 #define SIM_MIT_KP_DEFAULT           500.0f
 #define SIM_MIT_KD_DEFAULT           5.0f
@@ -7652,6 +7677,51 @@ static jsdk_status_t handshake_verified(jsdk_context_t *ctx, jsdk_joint_t *j)
     return JSDK_ERR_TIMEOUT;
 }
 
+/*
+ * MIT 扁平词汇的 MIT 位域线上量程兜底（固件 `cb_mit_range()`，1.0.7 起）：
+ *
+ *     pos_max = (P_MAX > 0) ? P_MAX : 12.5
+ *     vel_max = (V_MAX > 0) ? V_MAX : 1.0
+ *     kp_max  = (KP_MAX > 0) ? KP_MAX : 1.0
+ *     kd_max  = (KD_MAX > 0) ? KD_MAX : 1.0
+ *
+ * 出厂 `config.p_max = 0` 的语义是**关闭软限位**（`ml_pos_cmd_range()` 判
+ * `p_max <= p_min`），它不能兼任 16-bit 位置位域的满量程 —— 这是两件事。
+ * 主站不按同一规则兜底时：位置位域跨度为 0（编出来全是 0），而且
+ * `calib_is_sane()` 会直接把关节判成未标定。
+ */
+#define JSDK_MIT_WIRE_POS_FALLBACK   12.5f
+#define JSDK_MIT_WIRE_UNIT_FALLBACK  1.0f
+
+static void mit_scale_zero_fallback(jsdk_joint_t *j)
+{
+    uint8_t fell_back = 0u;
+
+    if ((j->profile_flags & (uint16_t)JSDK_PF_MIT_SCALE_ZERO_FALLBACK) == 0u) {
+        return;   /* 该家族没有这条契约（ODrive 的 0 就是 0，交给校验拒绝） */
+    }
+
+    if (!(j->range.pos_max > 0.0f)) {
+        j->range.pos_max = JSDK_MIT_WIRE_POS_FALLBACK;
+        fell_back = 1u;
+    }
+    if (!(j->range.vel_max > 0.0f)) {
+        j->range.vel_max = JSDK_MIT_WIRE_UNIT_FALLBACK;
+        fell_back = 1u;
+    }
+    if (!(j->range.kp_max > 0.0f)) {
+        j->range.kp_max = JSDK_MIT_WIRE_UNIT_FALLBACK;
+        fell_back = 1u;
+    }
+    if (!(j->range.kd_max > 0.0f)) {
+        j->range.kd_max = JSDK_MIT_WIRE_UNIT_FALLBACK;
+        fell_back = 1u;
+    }
+    if (fell_back) {
+        jsdk_joint_set_flags(j, (uint16_t)JSDK_JF_SCALE_FALLBACK);
+    }
+}
+
 /**
  * 从描述符解析出该关节的全部必需端点并读回标定值。
  *
@@ -7696,7 +7766,8 @@ static jsdk_status_t calibrate_joint(jsdk_context_t *ctx, jsdk_joint_t *j)
      *
      * 取 `current_lim`（而不是 `current_lim / 2` 之类）是因为它本身就是设备的
      * “额定/告警”电流：真机 40 A × 0.0864797 ≈ 3.459 N·m。它比固件自带的
-     * `torque_lim` 默认（2.58 N·m，见 `motor.hpp`）略大，属于合理的工作区间。
+     * `torque_lim` 默认（2026-11 起为 3.0 N·m，见 `prefs_defs.c`）略大，
+     * 属于合理的工作区间；注意 CSP/CSV 帧一旦发出就会**覆盖**这个默认值。
      *
      * 端点缺失/读失败**不阻塞 configure** —— 只是没有默认值，届时由
      * `jsdk_joint__tau_lim_to_wire_a()` 兑底并置 `JSDK_JF_TORQUE_LIM_UNSET`。
@@ -7795,6 +7866,9 @@ static jsdk_status_t calibrate_joint(jsdk_context_t *ctx, jsdk_joint_t *j)
         jsdk_joint_seterr(j, "read MIT kd range endpoint failed");
         return JSDK_ERR_TRANSPORT;
     }
+
+    /* MIT 词汇：0 量程不是量程（见本函数上方的 mit_scale_zero_fallback 注释）。 */
+    mit_scale_zero_fallback(j);
 
     /* --- 3. 设备侧杂项（缺失不致命；宽度按描述符，不猜） --- */
     if (j->ep_break_timeout != 0u) {
@@ -9901,6 +9975,25 @@ static const bit_name_t k_axis_err[] = {
     { 20u, "CAN_BUS_FAILED" },
 };
 
+/*
+ * MIT 扁平词汇固件的原始故障位图（`foc.h` 的 `FAULT_*`）：
+ * 固件把**所有**故障压进一个 `controller.fault`，0x45 的 type 0/3/4/5 都只是
+ * 它的切片（motor = OC|OVERLOAD、controller = POS|STALL、system = OV|UV、
+ * axis = 全量）。**位号与 ODrive 的 `Axis::Error` 毫无关系**，混用会把
+ * STALL(7) 读成 SENSORLESS_ESTIMATOR_FAILED、OVERLOAD(8) 读成 ENCODER_FAILED。
+ */
+static const bit_name_t k_mit_fault[] = {
+    { 0u, "BUS_OVERVOLTAGE" },
+    { 1u, "PHASE_OVERCURRENT" },
+    { 2u, "ESTOP_REQUESTED" },
+    { 3u, "POSITION_ERROR" },
+    { 4u, "BUS_UNDERVOLTAGE" },
+    { 5u, "FET_OVER_TEMP" },
+    { 6u, "MOTOR_OVER_TEMP" },
+    { 7u, "STALL" },       /* 固件 1.1.1 新增 */
+    { 8u, "OVERLOAD" },    /* 固件 1.1.2 新增（I²t 绕组热模型） */
+};
+
 static const char *const k_hb_err[5] = {
     "axis",        /* CB_HB_ERR_AXIS       0x01 */
     "motor",       /* CB_HB_ERR_MOTOR      0x02 */
@@ -9971,6 +10064,38 @@ const char *jsdk_axis_error_first(uint32_t value, unsigned *bit_out)
     return NULL;
 }
 
+const char *jsdk_mit_fault_bit_name(unsigned bit)
+{
+    unsigned i;
+
+    for (i = 0u; i < (unsigned)(sizeof k_mit_fault / sizeof k_mit_fault[0]); ++i) {
+        if (k_mit_fault[i].bit == bit) return k_mit_fault[i].name;
+    }
+    return NULL;
+}
+
+const char *jsdk_mit_fault_first(uint32_t value, unsigned *bit_out)
+{
+    unsigned i;
+
+    for (i = 0u; i < (unsigned)(sizeof k_mit_fault / sizeof k_mit_fault[0]); ++i) {
+        if (value & (1u << k_mit_fault[i].bit)) {
+            if (bit_out) *bit_out = k_mit_fault[i].bit;
+            return k_mit_fault[i].name;
+        }
+    }
+    if (bit_out) *bit_out = 0u;
+    return NULL;
+}
+
+/*
+ * 原始位图的语义随家族不同（见 joint_sdk.h §13.1 的 ⚠）。
+ * 用公共 getter 而不是直接读 `dev_family`：诊断命令（CLI `err`）不跑
+ * configure，getter 会按描述符只读探测一次家族。
+ * ⚠ 返回 AUTO（描述符还没有 / 两族都不匹配）时**不猜**：位图语义未知，
+ *   套 ODrive 的表会把 STALL(bit 7) 报成 SENSORLESS_ESTIMATOR_FAILED。
+ */
+
 const char *jsdk_can_axis_state_name(uint8_t can_axis_state)
 {
     if (can_axis_state >= (uint8_t)(sizeof k_can_axis_state / sizeof k_can_axis_state[0])) {
@@ -10013,6 +10138,7 @@ int jsdk_joint_describe_fault(const jsdk_joint_t *j, char *buf, size_t cap)
 {
     size_t n = 0u;
     unsigned b;
+    int fam, mit_bits, odrv_bits;
 
     if (!j || !buf || cap == 0u) return 0;
     buf[0] = '\0';
@@ -10020,6 +10146,10 @@ int jsdk_joint_describe_fault(const jsdk_joint_t *j, char *buf, size_t cap)
     if (!jsdk_joint_check(j)) {
         return (int)app(buf, cap, n, "invalid joint");
     }
+
+    fam       = jsdk_joint_get_device_family(j);
+    mit_bits  = (fam == (int)JSDK_DEVFAMILY_CYBERBEAST_MIT);
+    odrv_bits = (fam == (int)JSDK_DEVFAMILY_ODRIVE);
 
     /* 32-bit 明细（来自 0x45；未查询时为 0） */
     if (j->fault.valid) {
@@ -10029,7 +10159,12 @@ int jsdk_joint_describe_fault(const jsdk_joint_t *j, char *buf, size_t cap)
         n = app(buf, cap, n, "detail_err=");
         n = app_u32_hex(buf, cap, n, v);
         if (v != 0u) {
-            const char *nm = jsdk_axis_error_first(j->fault.axis_error, &b);
+            /* MIT 词汇：0x45 的 6 个 type 是**同一个位图**的切片，按合并值
+               取名（否则只落在 controller 切片里的 STALL 会取不到名字）。
+               AUTO = 语义未知 ⇒ 只给原始值。 */
+            const char *nm = mit_bits ? jsdk_mit_fault_first(v, &b)
+                            : odrv_bits ? jsdk_axis_error_first(j->fault.axis_error, &b)
+                            : NULL;
             if (nm) { n = app(buf, cap, n, "("); n = app(buf, cap, n, nm);
                       n = app(buf, cap, n, ")"); }
         }
@@ -10039,7 +10174,9 @@ int jsdk_joint_describe_fault(const jsdk_joint_t *j, char *buf, size_t cap)
     n = app(buf, cap, n, "axis_error=");
     n = app_u32_hex(buf, cap, n, j->fb.axis_error);
     {
-        const char *nm = jsdk_axis_error_first(j->fb.axis_error, &b);
+        const char *nm = mit_bits ? jsdk_mit_fault_first(j->fb.axis_error, &b)
+                       : odrv_bits ? jsdk_axis_error_first(j->fb.axis_error, &b)
+                       : NULL;      /* AUTO：不猜 */
         if (nm) { n = app(buf, cap, n, "("); n = app(buf, cap, n, nm);
                   n = app(buf, cap, n, ")"); }
     }
@@ -10692,8 +10829,14 @@ void jsdk_joint__on_mit_response(jsdk_joint_t *j, const uint8_t *data, uint8_t l
     j->fb.pos        = (double)r.pos;
     j->fb.vel        = (double)r.vel;
     j->fb.current_A  = (double)r.current;
+    /*
+     * 估算：电流 → 电机端力矩 → 输出端。用的是 `config.kt`。
+     * ⚠ 固件 1.0.7 起 MTPA（`config.enable_mtpa`，默认关）会让等效力矩常数
+     *   `kt_eff > kt`（含磁阻分量）；开启后本估算会**偏低**，精确值读端点
+     *   `telemetry.torque` / `telemetry.current_kt_eff`（RT 路径不额外发帧）。
+     */
     j->fb.torque_Nm  = (double)r.current * (double)j->torque_constant
-                     * (double)j->gear_ratio;   /* 估算：电流→电机端力矩→输出端 */
+                     * (double)j->gear_ratio;
     j->fb.t_motor_C  = (double)r.motor_temp_c;
     j->fb.t_fet_C    = (double)r.mos_temp_c;
     j->fb.err_code   = r.err_code;
@@ -10786,6 +10929,7 @@ void jsdk_joint__on_current_a(jsdk_joint_t *j, double iq_a)
 {
     if (!jsdk_joint_check(j)) return;
     j->fb.current_A = iq_a;
+    /* 同 `on_mit_response()`：MTPA 开启时 `kt_eff > config.kt`，估算偏低。 */
     j->fb.torque_Nm = iq_a * (double)j->torque_constant * (double)j->gear_ratio;
     touch_feedback(j, j->ctx ? j->ctx->now_ms : 0u);
     jsdk_joint__refresh_state(j);
@@ -11530,8 +11674,18 @@ void jsdk_joint__cycle_end_all(jsdk_context_t *ctx)
         /* 量程未标定 → 不发任何控制帧（§6.10：绝不用错误量程算出错误力矩） */
         if (!j->calibrated) continue;
 
-        /* 还没使能过 → 绝不替客户发帧（见 tx_active 的说明） */
-        if (!j->tx_active && !j->enable_pending) { j->hold_requested = 0u; continue; }
+        /*
+         * 还没使能过 → 绝不替客户发帧（见 tx_active 的说明）。
+         * ⚠ 但 **fault-reset 必须例外**：它本来就是给“锁了故障、现在静止/未使能”
+         *   的关节用的（最常见场景：ESTOP 后在 MENU 里）。真机实测：漏掉这一项，
+         *   `fault-reset` 一个帧都不发，2 s 后报 "device still reports a fault"，
+         *   而同样的 CLEAR_ERRORS 手工发 3 次就能清。STOP_MOTOR/CLEAR_ERRORS
+         *   都不产生力矩，放行是安全的。
+         */
+        if (!j->tx_active && !j->enable_pending && !j->faultreset_pending) {
+            j->hold_requested = 0u;
+            continue;
+        }
 
         /* 本周期已经发过（例如已经用广播帧驱动过这个关节） → 不重复发单播 */
         if (j->sent_cycle) { j->hold_requested = 0u; continue; }
@@ -12449,7 +12603,15 @@ jsdk_status_t jsdk_joint_fault_reset_wait(jsdk_joint_t *j, uint32_t timeout_ms)
     jsdk_joint__refresh_state(j);
 
     if (cleared) {
-        if (j->fb.err_code != 0u || j->fb.hb_error != 0u) {
+        /*
+         * 六个位图全 0 是**权威读数**；`err_code` / `hb_error` 只是上一帧的派生
+         * 摘要。设备清完故障后停在 MENU，不会再发带错的 MIT 响应/心跳来刷新它们，
+         * 保留旧快照会让 `is_fault()` 在真正清干净之后继续报“有故障”
+         * （真机实测：清完 ESTOP 后 `err_name` 仍挂着 CAN_TIMEOUT）。
+         */
+        int stale_summary = (j->fb.err_code != 0u || j->fb.hb_error != 0u);
+
+        if (stale_summary) {
             jsdk_ctx_seterr(j->ctx,
                 "faults cleared%s; note mit_err=0x%08lX hb=0x%02X are stale snapshots "
                 "from the last frame, not a live fault",
@@ -12460,6 +12622,8 @@ jsdk_status_t jsdk_joint_fault_reset_wait(jsdk_joint_t *j, uint32_t timeout_ms)
                             wrote_latch
                                 ? " (CLEAR_ERRORS + axis error endpoint write)" : "");
         }
+        j->fb.err_code  = 0u;
+        j->fb.hb_error  = 0u;
         return JSDK_OK;
     }
 
@@ -13723,6 +13887,12 @@ static const jsdk_profile_path_t k_odrive_paths[] = {
  *   更老的固件没有这个端点，同一条派生路径即可覆盖。
  * ⚠ **响应帧**的电流满量程是另一个值（固件 `cur = I_MAX × GR`），见
  *   `JSDK_PF_MIT_CUR_FS_IMAX_GR`。
+ * ⚠ `config.p_max` 出厂默认 **0 = 关闭软限位**（`p_max <= p_min`），它不是
+ *   MIT 16-bit 位置位域的满量程：固件 1.0.7 起 `cb_mit_range()` 在 `p_max <= 0`
+ *   时按 **±12.5 rad** 编解码（v/kp/kd 读到 0 按 1.0）。所以这里置
+ *   `JSDK_PF_MIT_SCALE_ZERO_FALLBACK`：`calibrate_joint()` 按同一规则兜底，
+ *   否则位置位域跨度为 0、命令与反馈整体错位（1.0.5 里这个兜底曾是 1.0 rad，
+ *   而且没有版本号可区分 ⇒ 老固件用 `cfg.mit_max_pos` 显式给值）。
  * ⚠ 状态与标定也不走端点枚举：状态看 MIT 响应 / 心跳 nibble，标定写
  *   `action.calibrate`。两者都用能力位表达。
  */
@@ -13768,7 +13938,8 @@ static const jsdk_profile_def_t g_profiles[] = {
       JSDK_COUNT_OF(k_mit_paths),
       (uint16_t)(JSDK_PF_STATE_FROM_NIBBLE | JSDK_PF_ZERO_REQUIRES_IDLE
                  | JSDK_PF_WD_FEEDS_CURRENT | JSDK_PF_ZERO_NEEDS_BOOT
-                 | JSDK_PF_TAU_FS_ZERO_DERIVES | JSDK_PF_MIT_CUR_FS_IMAX_GR) },
+                 | JSDK_PF_TAU_FS_ZERO_DERIVES | JSDK_PF_MIT_CUR_FS_IMAX_GR
+                 | JSDK_PF_MIT_SCALE_ZERO_FALLBACK) },
 };
 
 #define JSDK_PROFILE_COUNT JSDK_COUNT_OF(g_profiles)
@@ -14057,8 +14228,30 @@ jsdk_status_t jsdk_joint_set_device_family(jsdk_joint_t *j, int family)
 
 int jsdk_joint_get_device_family(const jsdk_joint_t *j)
 {
+    unsigned i;
+
     if (!jsdk_joint_check(j)) return (int)JSDK_DEVFAMILY_AUTO;
-    return (int)j->dev_family;
+    if (j->dev_family != 0u) return (int)j->dev_family;
+
+    /*
+     * 还没跑 `configure()`（`dev_family == 0`）但描述符已在手时，按 AUTO 的
+     * 尝试顺序**只读探测**一次。为什么要这样：`err` 这类纯诊断命令不跑
+     * configure，而 0x45 的原始位图**按家族解释**（ODrive Axis::Error vs MIT
+     * FAULT_*），不探测就只能猜 —— 猜错会把 STALL 报成 SENSORLESS。
+     * `try_profile()` 是只读的（只填局部 set），不会改动关节状态。
+     */
+    if (!j->ctx || !j->ctx->desc_present) return (int)JSDK_DEVFAMILY_AUTO;
+    for (i = 0u; i < JSDK_PROFILE_COUNT; ++i) {
+        const jsdk_profile_def_t *d = &g_profiles[i];
+        jsdk_ep_set_t set;
+
+        if (j->family_hint != (uint8_t)JSDK_DEVFAMILY_AUTO
+            && j->family_hint != d->family) {
+            continue;
+        }
+        if (try_profile(j->ctx, j, d, &set)) return (int)d->family;
+    }
+    return (int)JSDK_DEVFAMILY_AUTO;
 }
 
 /* ======================== src/core/jsdk_state_poll.c ======================== */

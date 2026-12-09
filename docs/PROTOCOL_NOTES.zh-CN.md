@@ -419,6 +419,25 @@ current_A = cb_u2f(c, -max_current, max_current, 12);
 超出量程的**真实位置**会在线上被钳位 → SDK 不应据此判断"位置回绕"，
 `pos_unwrap` 默认关闭。
 
+> ⚠ **MIT 扁平词汇固件（端点 `config.p_max`）的满量程契约**（固件 1.0.7 起，
+> `cb_mit_range()`）：
+>
+> ```
+> pos_max = (config.p_max > 0) ? config.p_max : 12.5
+> vel_max = (config.v_max > 0) ? config.v_max : 1.0
+> kp_max  = (config.kp_max > 0) ? config.kp_max : 1.0
+> kd_max  = (config.kd_max > 0) ? config.kd_max : 1.0
+> ```
+>
+> `p_max = 0` 是**关闭软限位**（出厂默认，`ml_pos_cmd_range()` 判 `p_max <= p_min`），
+> 它**不是**位置位域的满量程 —— 两件事。主站不按同一规则兜底时位置位域跨度为 0
+> （编出来全是 0）。SDK 已实现（能力位 `MIT_SCALE_ZERO_FALLBACK`，
+> 置 `JSDK_JF_SCALE_FALLBACK`）。
+>
+> ⚠ **不能靠版本号判断**：1.0.5 里同时存在“0 → 1.0 rad”的旧行为和“0 → 12.5 rad”的
+> 新行为（行为改动没有伴随版本号变化）。接老固件时用 `jsdk_joint_config_t::mit_max_pos`
+> 显式给量程。
+
 ---
 
 ### 4.3 POS_CONTROL (0x01) / POS_CONTROL_BCAST (0x81)
@@ -742,6 +761,22 @@ motor.config.torque_lim = cur_limit_A × torque_constant   ← ⚠ 持久改写
 | `0x49` STATUS_FEEDBACK | 无 | **MIT 响应格式**（8 B） | `0x00` |
 
 `0x45` 的 `errorType`：`0 motor / 1 encoder / 2 sensorless / 3 controller / 4 system(ODrive) / 5 axis`。
+
+> ⚠ **MIT 扁平词汇固件**（`config.*` 那族）里 6 个 type 是**同一个位图**
+> （`controller.fault`，`foc.h` 的 `FAULT_*`）的切片，**位号不是 ODrive
+> `Axis::Error`**：
+>
+> | type | 返回 |
+> |---|---|
+> | 0 motor | `FAULT_OC \| FAULT_OVERLOAD` |
+> | 3 controller | `FAULT_POS \| FAULT_STALL` |
+> | 4 system | `FAULT_OV \| FAULT_UV` |
+> | 5 axis | `controller.fault`（全量） |
+>
+> 位 0..8 = 母线过压 / 相过流 / 急停 / 位置跟随 / 母线欠压 / MOS 过温 /
+> 电机过温 / **堵转 STALL（1.1.1）** / **绕组过载 OVERLOAD（1.1.2，I²t）**。
+> SDK 侧用 `jsdk_mit_fault_bit_name()`（`jsdk_joint_describe_fault()` 已按家族自动选表）；
+> 用 ODrive 的表解它会把 STALL 读成 `SENSORLESS_ESTIMATOR_FAILED`。
 
 > ⚠ 只有 `0x40` 与 `0x49` 的回复是 `MsgType 0x00`；`0x41`..`0x47` 的回复带**自己的** MsgType，
 > 且 `Priority = QUERY`、`Seq = 0`。混用会导致解复用错误。
